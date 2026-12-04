@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import torch
 import torch.nn as nn
 from PIL import Image
-from eval.verification import test_pairs
+from eval.verification import test_pairs, load_pair_arrays, test_pairs_from_array
 
 
 class StubModel(nn.Module):
@@ -44,6 +44,13 @@ def main():
         assert set(result.keys()) == {"acc", "acc_std", "xnorm", "tar_far_1e-3"}
         assert 0.0 <= result["acc"] <= 1.0
         assert result["acc"] > 0.9, result
+
+        # 预加载图片后再次评估，结果必须一致
+        images, issame = load_pair_arrays(pairs)
+        assert images.dtype.name == "uint8" and images.shape[0] == len(pairs) * 2
+        cached = test_pairs_from_array(StubModel().eval(), images, issame,
+                                       batch_size=8, device="cpu")
+        assert abs(cached["acc"] - result["acc"]) < 1e-9, (cached, result)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print("PASS")

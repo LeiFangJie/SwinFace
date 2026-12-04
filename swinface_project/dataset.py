@@ -385,6 +385,8 @@ class MS1MImageFolderDataset(Dataset):
                 transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
             ])
         self._build_samples()
+        # 训练/验证切分已展开为路径列表，释放原始索引字典以降低内存占用
+        self.index = None
         self._warned_corrupt = False
 
     def _build_samples(self) -> None:

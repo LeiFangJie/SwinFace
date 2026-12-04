@@ -156,10 +156,17 @@ def get_edge_train_dataloader(data_choose, config, local_rank=0):
     else:
         raise ValueError(f"未知的训练数据集: {data_choose}")
 
+    # Windows 下 spawn 子进程会复制整个数据集；识别集包含数百万路径，
+    # 必须在主进程加载，小数据集才启用子进程并行
+    if data_choose == "recognition":
+        num_workers = getattr(config, "recognition_num_workers", 0)
+    else:
+        num_workers = getattr(config, "num_workers", 0)
+
     return torch.utils.data.DataLoader(
         dataset, batch_size=batch_size, shuffle=True, drop_last=True,
-        num_workers=config.num_workers, pin_memory=True,
-        persistent_workers=config.num_workers > 0)
+        num_workers=num_workers, pin_memory=True,
+        persistent_workers=num_workers > 0)
 
 
 def get_edge_val_dataloader(data_choose, config):
@@ -178,4 +185,4 @@ def get_edge_val_dataloader(data_choose, config):
 
     return torch.utils.data.DataLoader(
         dataset, batch_size=config.val_batch_size, shuffle=False, drop_last=False,
-        num_workers=0, pin_memory=True)
+        num_workers=min(getattr(config, "num_workers", 0), 2), pin_memory=True)

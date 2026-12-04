@@ -40,7 +40,8 @@ config.recognition_bz = 64
 config.age_gender_bz = 32
 config.expression_bz = 32
 config.val_batch_size = 128
-config.num_workers = 4
+config.num_workers = 2            # UTK/RAF 小数据集的子进程数
+config.recognition_num_workers = 0  # MS1M 路径表巨大，Windows 下须在主进程加载
 config.seed = 2048
 
 config.val_num_ids = 1000         # MS1M 留出的验证身份数
@@ -66,7 +67,8 @@ config.fp16 = True
 
 config.total_step = 80000
 config.warmup_step = 4000
-config.verbose = 2000
+config.verbose = 2000             # 日志打印间隔
+config.eval_verbose = 5000        # 验证间隔（读图量大，适当降低频率）
 config.save_verbose = 4000
 
 # -----------------------------------------------------------------------------

@@ -27,6 +27,7 @@
 import datetime
 import os
 import pickle
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import sklearn
@@ -417,49 +418,61 @@ def dumpR(data_set,
 
 
 @torch.no_grad()
-def test_pairs(model, pairs, batch_size=128, device="cuda", image_size=112):
-    """基于图像路径对的人脸 1:1 验证
+def _extract_embedding(output):
+    """从模型输出中取识别特征"""
+    if isinstance(output, dict):
+        return output["Recognition"]
+    if isinstance(output, (tuple, list)):
+        return output[0]
+    return output
 
-    参数:
-        model: 输出 embedding / tuple / dict 的模型（内部调用 eval 模式）
-        pairs: [(图片路径A, 图片路径B, 是否同一人), ...]
-        batch_size: 每批处理的样本对数量
-        device: 推理设备
-        image_size: 输入分辨率
+
+def load_pair_arrays(pairs, image_size=112, io_workers=8):
+    """一次性把验证对图片读入内存（uint8），避免每次评估重复读盘
 
     返回:
-        dict: acc、acc_std、xnorm、tar_far_1e-3
+        images: (2 * len(pairs), 3, image_size, image_size) uint8
+        issame: (len(pairs),) bool
+    """
+    def load_image(path):
+        image = Image.open(path).convert("RGB").resize((image_size, image_size))
+        return np.asarray(image, dtype=np.uint8).transpose(2, 0, 1)
+
+    paths = [path for path_a, path_b, _ in pairs for path in (path_a, path_b)]
+    with ThreadPoolExecutor(max_workers=io_workers) as pool:
+        loaded = list(pool.map(load_image, paths))
+    images = np.stack(loaded, axis=0)
+    issame = np.asarray([bool(same) for _, _, same in pairs], dtype=bool)
+    return images, issame
+
+
+@torch.no_grad()
+def test_pairs_from_array(model, images, issame, batch_size=128, device="cuda"):
+    """基于已预加载图片数组的人脸验证
+
+    参数:
+        model: 输出 embedding / tuple / dict 的模型
+        images: (2N, 3, H, W) uint8 数组，相邻两项构成一对
+        issame: (N,) 布尔数组
     """
     model.eval()
-    issame_list = [bool(same) for _, _, same in pairs]
-    embeddings_list = []
+    num_pairs = len(issame)
+    embeddings_normal, embeddings_flip = [], []
 
-    for flip in (False, True):
-        embeddings = []
-        for start in range(0, len(pairs), batch_size):
-            chunk = pairs[start:start + batch_size]
-            images = []
-            for path_a, path_b, _ in chunk:
-                for path in (path_a, path_b):
-                    image = Image.open(path).convert("RGB").resize((image_size, image_size))
-                    array = np.asarray(image, dtype=np.float32).transpose(2, 0, 1)
-                    if flip:
-                        array = np.flip(array, axis=2).copy()
-                    images.append(array)
-            tensor = torch.from_numpy(np.stack(images, axis=0)).to(device)
-            output = model(tensor)
-            if isinstance(output, dict):
-                embedding = output["Recognition"]
-            elif isinstance(output, (tuple, list)):
-                embedding = output[0]
-            else:
-                embedding = output
-            embeddings.append(embedding.detach().cpu().numpy())
-        embeddings = normalize(np.concatenate(embeddings, axis=0))
-        embeddings_list.append(embeddings)
+    for start in range(0, num_pairs, batch_size):
+        end = min(start + batch_size, num_pairs)
+        batch = images[start * 2:end * 2].astype(np.float32)
+        flipped = np.flip(batch, axis=3).copy()
+        for array, collector in ((batch, embeddings_normal),
+                                 (flipped, embeddings_flip)):
+            tensor = torch.from_numpy(array).to(device)
+            embedding = _extract_embedding(model(tensor))
+            collector.append(embedding.detach().cpu().numpy())
 
+    embeddings_list = [normalize(np.concatenate(embeddings_normal, axis=0)),
+                       normalize(np.concatenate(embeddings_flip, axis=0))]
     merged = normalize(embeddings_list[0] + embeddings_list[1])
-    _, _, accuracy, val, val_std, _ = evaluate(merged, issame_list, nrof_folds=10)
+    _, _, accuracy, val, val_std, _ = evaluate(merged, list(issame), nrof_folds=10)
 
     xnorm = float(np.mean(np.linalg.norm(embeddings_list[0], axis=1)))
     return {
@@ -468,3 +481,12 @@ def test_pairs(model, pairs, batch_size=128, device="cuda", image_size=112):
         "xnorm": xnorm,
         "tar_far_1e-3": float(val),
     }
+
+
+def test_pairs(model, pairs, batch_size=128, device="cuda", image_size=112,
+               io_workers=8):
+    """基于图像路径对的人脸 1:1 验证（内部一次性读图）"""
+    images, issame = load_pair_arrays(pairs, image_size=image_size,
+                                      io_workers=io_workers)
+    return test_pairs_from_array(model, images, issame,
+                                 batch_size=batch_size, device=device)
