@@ -1,0 +1,96 @@
+"""损坏图片回退测试：回退后图片与标签必须保持一致"""
+
+import os
+import sys
+import tempfile
+import shutil
+import csv
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from PIL import Image
+from dataset import MS1MImageFolderDataset
+from analysis.datasets import UTKFaceAlignedDataset, RAFCSVDataset
+
+
+def make_img(path, color, size=(112, 112)):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    Image.new("RGB", size, color).save(path)
+
+
+def is_red(image):
+    """判断图片主色是否为红色（R 通道显著高于 B 通道）"""
+    return float(image[0].mean()) > float(image[2].mean())
+
+
+def main():
+    root = tempfile.mkdtemp()
+    try:
+        # --- MS1M：A 类红色，B 类蓝色；A/a1 是坏图 ---
+        rec = os.path.join(root, "rec")
+        make_img(os.path.join(rec, "A", "a0.jpg"), (220, 10, 10))
+        make_img(os.path.join(rec, "A", "a1.jpg"), (220, 10, 10))
+        with open(os.path.join(rec, "A", "a1.jpg"), "wb") as f:
+            f.write(b"bad")
+        make_img(os.path.join(rec, "B", "b0.jpg"), (10, 10, 220))
+        make_img(os.path.join(rec, "B", "b1.jpg"), (10, 10, 220))
+        ds_rec = MS1MImageFolderDataset(
+            rec, split="train", seed=1, cache_path=os.path.join(root, "rec.pkl"),
+            val_num_ids=0, num_val_pairs=0)
+        bad_index = ds_rec.paths.index(os.path.join(rec, "A", "a1.jpg"))
+        image, current = ds_rec._load_image(bad_index)
+        assert current != bad_index, "损坏图片应回退到相邻样本"
+        label = ds_rec.labels[current]
+        assert (label == 0) == is_red(image), (label, image.mean(dim=(1, 2)))
+
+        # --- UTK：10~19 岁红色，20~29 岁蓝色；11 岁是坏图 ---
+        utk = os.path.join(root, "utk")
+        for age in range(10, 30):
+            color = (220, 10, 10) if age < 20 else (10, 10, 220)
+            make_img(os.path.join(utk, f"{age}_0_0_{age}.jpg"), color)
+        with open(os.path.join(utk, "11_0_0_11.jpg"), "wb") as f:
+            f.write(b"bad")
+        datasets = [
+            UTKFaceAlignedDataset(utk, "train", val_ratio=0.1, seed=2,
+                                  cache_path=os.path.join(root, "utk.pkl")),
+            UTKFaceAlignedDataset(utk, "val", val_ratio=0.1, seed=2,
+                                  cache_path=os.path.join(root, "utk.pkl")),
+        ]
+        located = False
+        for ds in datasets:
+            relative_paths = [item[0] for item in ds.items]
+            target = [i for i, p in enumerate(relative_paths) if "11_0_0_11" in p]
+            if not target:
+                continue
+            located = True
+            image, current = ds._load_image(target[0])
+            assert current != target[0]
+            age = ds.items[current][1]
+            assert (age < 20) == is_red(image), (age, image.mean(dim=(1, 2)))
+        assert located, "坏图应出现在某个划分中"
+
+        # --- RAF：标签 1 红色，标签 7 蓝色；标签 1 的第二张是坏图 ---
+        raf = os.path.join(root, "raf")
+        make_img(os.path.join(raf, "DATASET", "train", "1", "a.jpg"), (220, 10, 10), (100, 100))
+        make_img(os.path.join(raf, "DATASET", "train", "7", "b.jpg"), (10, 10, 220), (100, 100))
+        make_img(os.path.join(raf, "DATASET", "train", "7", "c.jpg"), (10, 10, 220), (100, 100))
+        with open(os.path.join(raf, "train_labels.csv"), "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["image", "label"])
+            writer.writerow(["a.jpg", 1])
+            writer.writerow(["b.jpg", 7])   # 内容损坏
+            writer.writerow(["c.jpg", 7])
+        with open(os.path.join(raf, "DATASET", "train", "7", "b.jpg"), "wb") as f:
+            f.write(b"bad")
+        ds_raf = RAFCSVDataset(raf, "train")
+        image, current = ds_raf._load_image(1)
+        assert current != 1
+        label = ds_raf.items[current][1]
+        assert (label == 0) == is_red(image), (label, image.mean(dim=(1, 2)))
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print("PASS")
+
+
+if __name__ == "__main__":
+    main()

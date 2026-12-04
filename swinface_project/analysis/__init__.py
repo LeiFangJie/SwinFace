@@ -44,6 +44,22 @@ def build_train_transform(config):
     return transforms.Compose(operations)
 
 
+def build_recognition_transform(config):
+    """人脸识别训练增强（仅水平翻转 + 轻量色彩抖动，不做几何形变）"""
+    image_size = getattr(config, "img_size", 112)
+    color_jitter = getattr(config, "AUG_COLOR_JITTER", 0.15)
+    operations = [transforms.RandomHorizontalFlip()]
+    if color_jitter and color_jitter > 0:
+        operations.append(transforms.ColorJitter(
+            brightness=0.15, contrast=0.15, saturation=0.15))
+    operations.extend([
+        transforms.Resize([image_size, image_size]),
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
+    ])
+    return transforms.Compose(operations)
+
+
 def build_val_transform(config):
     """构建验证期预处理（仅缩放与标准化）"""
     image_size = getattr(config, "img_size", 112)
@@ -135,7 +151,11 @@ def get_edge_train_dataloader(data_choose, config, local_rank=0):
     data_choose: "recognition" / "utk_face" / "expression"
     """
     os.makedirs(config.cache_dir, exist_ok=True)
-    transform = build_train_transform(config)
+    if data_choose == "recognition":
+        # 识别任务不做几何形变，避免破坏对齐人脸的类内紧致度
+        transform = build_recognition_transform(config)
+    else:
+        transform = build_train_transform(config)
     if data_choose == "recognition":
         dataset = MS1MImageFolderDataset(
             root_dir=config.rec, split="train", seed=config.seed,

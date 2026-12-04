@@ -75,6 +75,13 @@ def main():
 
         val_images, val_labels = next(iter(get_edge_val_dataloader("expression", cfg)))
         assert val_images.shape[1:] == (3, 112, 112) and int(val_labels.max()) <= 6
+
+        # 识别任务不得使用强几何形变（spec 5.1），UTK/RAF 仍使用
+        rec_ops = [type(op).__name__ for op in dl_rec.dataset.transform.transforms]
+        utk_ops = [type(op).__name__ for op in dl_utk.dataset.transform.transforms]
+        assert "RandomHorizontalFlip" in rec_ops
+        assert "RandomAffine" not in rec_ops, rec_ops
+        assert "RandomAffine" in utk_ops, utk_ops
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print("PASS")

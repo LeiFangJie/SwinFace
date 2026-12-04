@@ -430,20 +430,35 @@ def _extract_embedding(output):
 def load_pair_arrays(pairs, image_size=112, io_workers=8):
     """一次性把验证对图片读入内存（uint8），避免每次评估重复读盘
 
+    损坏或缺失的图片会使对应验证对被丢弃，保证不影响训练启动。
+
     返回:
-        images: (2 * len(pairs), 3, image_size, image_size) uint8
-        issame: (len(pairs),) bool
+        images: (2 * 有效对数, 3, image_size, image_size) uint8
+        issame: (有效对数,) bool
     """
     def load_image(path):
-        image = Image.open(path).convert("RGB").resize((image_size, image_size))
-        return np.asarray(image, dtype=np.uint8).transpose(2, 0, 1)
+        try:
+            image = Image.open(path).convert("RGB").resize((image_size, image_size))
+            return np.asarray(image, dtype=np.uint8).transpose(2, 0, 1)
+        except Exception:
+            return None
 
     paths = [path for path_a, path_b, _ in pairs for path in (path_a, path_b)]
     with ThreadPoolExecutor(max_workers=io_workers) as pool:
         loaded = list(pool.map(load_image, paths))
-    images = np.stack(loaded, axis=0)
-    issame = np.asarray([bool(same) for _, _, same in pairs], dtype=bool)
-    return images, issame
+
+    image_list = []
+    issame_list = []
+    for pair_index in range(len(pairs)):
+        first = loaded[pair_index * 2]
+        second = loaded[pair_index * 2 + 1]
+        if first is None or second is None:
+            continue
+        image_list.extend([first, second])
+        issame_list.append(bool(pairs[pair_index][2]))
+    if not image_list:
+        raise ValueError("没有可用的验证对（全部图片读取失败）")
+    return np.stack(image_list, axis=0), np.asarray(issame_list, dtype=bool)
 
 
 @torch.no_grad()
@@ -461,7 +476,9 @@ def test_pairs_from_array(model, images, issame, batch_size=128, device="cuda"):
 
     for start in range(0, num_pairs, batch_size):
         end = min(start + batch_size, num_pairs)
-        batch = images[start * 2:end * 2].astype(np.float32)
+        # 与训练/推理保持一致：像素归一化到 [-1, 1]
+        batch = images[start * 2:end * 2].astype(np.float32) / 255.0
+        batch = (batch - 0.5) / 0.5
         flipped = np.flip(batch, axis=3).copy()
         for array, collector in ((batch, embeddings_normal),
                                  (flipped, embeddings_flip)):
@@ -469,12 +486,14 @@ def test_pairs_from_array(model, images, issame, batch_size=128, device="cuda"):
             embedding = _extract_embedding(model(tensor))
             collector.append(embedding.detach().cpu().numpy())
 
-    embeddings_list = [normalize(np.concatenate(embeddings_normal, axis=0)),
+    raw_normal = np.concatenate(embeddings_normal, axis=0)
+    # XNorm 必须在 L2 归一化之前计算，否则恒为 1
+    xnorm = float(np.mean(np.linalg.norm(raw_normal, axis=1)))
+    embeddings_list = [normalize(raw_normal),
                        normalize(np.concatenate(embeddings_flip, axis=0))]
     merged = normalize(embeddings_list[0] + embeddings_list[1])
     _, _, accuracy, val, val_std, _ = evaluate(merged, list(issame), nrof_folds=10)
 
-    xnorm = float(np.mean(np.linalg.norm(embeddings_list[0], axis=1)))
     return {
         "acc": float(np.mean(accuracy)),
         "acc_std": float(np.std(accuracy)),

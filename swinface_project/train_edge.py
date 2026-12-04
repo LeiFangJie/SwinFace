@@ -38,6 +38,12 @@ class CycleLoader:
                 yield batch
 
 
+def clip_gradients(model, head, max_norm=5.0):
+    """对模型与分类头参数联合裁剪梯度（分类头是独立模块，必须显式包含）"""
+    parameters = list(model.parameters()) + list(head.parameters())
+    torch.nn.utils.clip_grad_norm_(parameters, max_norm)
+
+
 def build_optimizer(model, head, cfg):
     """构建 AdamW 优化器：主干使用较低学习率，其余模块使用基准学习率"""
     backbone_lr = cfg.lr * cfg.backbone_lr_scale
@@ -229,7 +235,7 @@ def main(args):
 
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            clip_gradients(model, head, max_norm=5.0)
             scaler.step(optimizer)
             scaler.update()
             scheduler.step_update(step)

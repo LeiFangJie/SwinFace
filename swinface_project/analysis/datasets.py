@@ -644,22 +644,26 @@ class UTKFaceAlignedDataset(torch.utils.data.Dataset):
         self._warned_corrupt = False
 
     def _load_image(self, index: int):
-        """加载图片；损坏文件向后重试，全部失败返回零张量"""
+        """加载图片，返回 (图片张量, 实际读取的样本索引)
+
+        损坏文件向后重试；调用方必须使用返回索引对应的标签。
+        """
         for offset in range(6):
-            relative_path = self.items[(index + offset) % len(self.items)][0]
+            current = (index + offset) % len(self.items)
+            relative_path = self.items[current][0]
             try:
                 image = Image.open(os.path.join(self.root_dir, relative_path)).convert("RGB")
-                return self.transform(image)
+                return self.transform(image), current
             except Exception as error:
                 if not self._warned_corrupt:
                     self._warned_corrupt = True
                     import logging
                     logging.warning("读取 UTK 图片失败，已跳过: %s (%s)", relative_path, error)
-        return torch.zeros((3, 112, 112), dtype=torch.float32)
+        return torch.zeros((3, 112, 112), dtype=torch.float32), index
 
     def __getitem__(self, index: int):
-        relative_path, age, gender = self.items[index]
-        image = self._load_image(index)
+        image, current = self._load_image(index)
+        _, age, gender = self.items[current]
         return (image,
                 torch.tensor([float(age)], dtype=torch.float32),
                 torch.tensor(gender, dtype=torch.long))
@@ -698,22 +702,26 @@ class RAFCSVDataset(torch.utils.data.Dataset):
         self._warned_corrupt = False
 
     def _load_image(self, index: int):
-        """加载图片；损坏文件向后重试，全部失败返回零张量"""
+        """加载图片，返回 (图片张量, 实际读取的样本索引)
+
+        损坏文件向后重试；调用方必须使用返回索引对应的标签。
+        """
         for offset in range(6):
-            image_path = self.items[(index + offset) % len(self.items)][0]
+            current = (index + offset) % len(self.items)
+            image_path = self.items[current][0]
             try:
                 image = Image.open(image_path).convert("RGB")
-                return self.transform(image)
+                return self.transform(image), current
             except Exception as error:
                 if not self._warned_corrupt:
                     self._warned_corrupt = True
                     import logging
                     logging.warning("读取 RAF 图片失败，已跳过: %s (%s)", image_path, error)
-        return torch.zeros((3, 112, 112), dtype=torch.float32)
+        return torch.zeros((3, 112, 112), dtype=torch.float32), index
 
     def __getitem__(self, index: int):
-        image = self._load_image(index)
-        return image, torch.tensor(self.items[index][1], dtype=torch.long)
+        image, current = self._load_image(index)
+        return image, torch.tensor(self.items[current][1], dtype=torch.long)
 
     def __len__(self) -> int:
         return len(self.items)

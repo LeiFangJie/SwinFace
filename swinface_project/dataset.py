@@ -410,22 +410,26 @@ class MS1MImageFolderDataset(Dataset):
         self.num_images = len(self.paths)
 
     def _load_image(self, index: int):
-        """加载图片；遇到损坏文件向后重试，全部失败返回零张量"""
+        """加载图片，返回 (图片张量, 实际读取的样本索引)
+
+        遇到损坏文件向后重试；全部失败时返回零张量，索引保持原样。
+        调用方必须使用返回索引对应的标签，避免图片与标签错位。
+        """
         for offset in range(6):
             current = (index + offset) % len(self.paths)
             try:
                 image = Image.open(self.paths[current]).convert("RGB")
-                return self.transform(image)
+                return self.transform(image), current
             except Exception as error:  # 损坏/缺失文件
                 if not self._warned_corrupt:
                     self._warned_corrupt = True
                     import logging
                     logging.warning("读取图片失败，已跳过: %s (%s)", self.paths[current], error)
-        return torch.zeros((3, 112, 112), dtype=torch.float32)
+        return torch.zeros((3, 112, 112), dtype=torch.float32), index
 
     def __getitem__(self, index: int):
-        image = self._load_image(index)
-        return image, self.labels[index]
+        image, current = self._load_image(index)
+        return image, self.labels[current]
 
     def __len__(self) -> int:
         return len(self.paths)

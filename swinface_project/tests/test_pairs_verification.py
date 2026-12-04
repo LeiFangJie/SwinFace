@@ -51,6 +51,32 @@ def main():
         cached = test_pairs_from_array(StubModel().eval(), images, issame,
                                        batch_size=8, device="cpu")
         assert abs(cached["acc"] - result["acc"]) < 1e-9, (cached, result)
+
+        # 输入必须归一化到 [-1, 1]（与训练预处理一致）
+        class RangeRecorder(StubModel):
+            def __init__(self):
+                super().__init__()
+                self.minimum = 1e9
+                self.maximum = -1e9
+
+            def forward(self, x):
+                self.minimum = min(self.minimum, float(x.min()))
+                self.maximum = max(self.maximum, float(x.max()))
+                return super().forward(x)
+
+        recorder = RangeRecorder()
+        test_pairs_from_array(recorder, images, issame, batch_size=8, device="cpu")
+        assert recorder.minimum >= -1.0 - 1e-6, recorder.minimum
+        assert recorder.maximum <= 1.0 + 1e-6, recorder.maximum
+
+        # XNorm 必须是归一化之前的真实尺度，而不是恒为 1
+        assert abs(result["xnorm"] - 1.0) > 1e-3, result["xnorm"]
+
+        # 验证对包含损坏图片时应丢弃该对而不是崩溃
+        bad_path = os.path.join(root, "missing.jpg")
+        tolerant_pairs = pairs + [(bad_path, bad_path, False)]
+        tolerant_images, tolerant_issame = load_pair_arrays(tolerant_pairs)
+        assert len(tolerant_issame) == len(pairs)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print("PASS")
