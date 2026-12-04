@@ -1,19 +1,26 @@
 import numbers
 import os
+import pickle
 import queue as Queue
+import random
 import threading
 from typing import Iterable
 
-import mxnet as mx
 import numpy as np
 import torch
 from functools import partial
+from PIL import Image
 from torch import distributed
 from torch.utils.data import DataLoader, Dataset
 from torchvision import transforms
 from torchvision.datasets import ImageFolder
 from utils.utils_distributed_sampler import DistributedSampler
 from utils.utils_distributed_sampler import get_dist_info, worker_init_fn
+
+try:
+    import mxnet as mx
+except ImportError:  # 未安装 mxnet 时仅影响 .rec/.idx 数据管线
+    mx = None
 
 
 def get_dataloader(
@@ -136,6 +143,8 @@ class DataLoaderX(DataLoader):
 class MXFaceDataset(Dataset):
     def __init__(self, root_dir, local_rank):
         super(MXFaceDataset, self).__init__()
+        if mx is None:
+            raise RuntimeError("MXFaceDataset 需要 mxnet，请安装 mxnet 或改用 ImageFolder 数据集")
         self.transform = transforms.Compose(
             [transforms.ToPILImage(),
              transforms.RandomHorizontalFlip(),
@@ -245,3 +254,176 @@ class DALIWarper(object):
 
     def reset(self):
         self.iter.reset()
+
+
+# -----------------------------------------------------------------------------
+# MS1MV2 ImageFolder 数据管线（无 mxnet 依赖，身份互斥划分 + 索引缓存）
+# -----------------------------------------------------------------------------
+
+MS1M_INDEX_VERSION = 1
+IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png")
+
+
+def _scan_image_folder(root_dir: str):
+    """扫描 ImageFolder 目录，返回按目录名排序的 [(目录名, [文件名...]), ...]
+
+    只收集常见图片后缀；空目录仍然保留（由调用方过滤）。
+    """
+    entries = []
+    with os.scandir(root_dir) as iterator:
+        for class_entry in iterator:
+            if not class_entry.is_dir():
+                continue
+            file_names = []
+            with os.scandir(class_entry.path) as file_iterator:
+                for file_entry in file_iterator:
+                    if file_entry.is_file() and file_entry.name.lower().endswith(IMAGE_EXTENSIONS):
+                        file_names.append(file_entry.name)
+            file_names.sort()
+            entries.append((class_entry.name, file_names))
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
+def build_ms1m_index(root_dir: str, seed: int = 2048, cache_path: str = None,
+                     val_num_ids: int = 1000, num_val_pairs: int = 6000,
+                     force: bool = False) -> dict:
+    """构建（或从缓存加载）MS1MV2 索引
+
+    训练/验证按身份目录严格互斥划分：随机抽取 val_num_ids 个至少有 2 张图的
+    身份作为验证身份池，其余身份全部用于训练。验证对只在验证身份池内生成。
+
+    参数:
+        root_dir: MS1MV2 根目录（每个子目录是一个身份）
+        seed: 划分与验证对生成的随机种子
+        cache_path: 缓存文件路径；None 表示不读写缓存
+        val_num_ids: 验证身份数量
+        num_val_pairs: 验证对总数（一半正样本、一半负样本）
+        force: 为 True 时忽略已有缓存强制重建
+    """
+    root_abs = os.path.abspath(root_dir)
+    if cache_path is not None and not force and os.path.exists(cache_path):
+        with open(cache_path, "rb") as handle:
+            cached = pickle.load(handle)
+        if (cached.get("version") == MS1M_INDEX_VERSION and cached.get("root") == root_abs
+                and cached.get("seed") == seed and cached.get("val_num_ids") == val_num_ids
+                and cached.get("num_val_pairs") == num_val_pairs):
+            return cached
+
+    entries = _scan_image_folder(root_abs)
+    entries = [(name, files) for name, files in entries if len(files) > 0]
+    if not entries:
+        raise ValueError(f"MS1MV2 目录为空或不存在有效图片: {root_abs}")
+
+    eligible_val_ids = [name for name, files in entries if len(files) >= 2]
+    rng_split = random.Random(seed)
+    rng_split.shuffle(eligible_val_ids)
+    val_ids = eligible_val_ids[:max(0, min(val_num_ids, len(eligible_val_ids)))]
+    val_id_set = set(val_ids)
+
+    train_class_dirs = [name for name, _ in entries if name not in val_id_set]
+    file_map = {name: files for name, files in entries}
+    train_files = {name: file_map[name] for name in train_class_dirs}
+    val_files = {name: file_map[name] for name in val_ids}
+
+    # 只在验证身份池内构造 1:1 验证对，杜绝身份泄露
+    rng_pairs = random.Random(seed + 1)
+    positive_count = num_val_pairs // 2
+    negative_count = num_val_pairs - positive_count
+    pairs = []
+    if val_ids:
+        for _ in range(positive_count):
+            identity = rng_pairs.choice(val_ids)
+            first, second = rng_pairs.sample(val_files[identity], 2)
+            pairs.append((os.path.join(identity, first), os.path.join(identity, second), True))
+        if len(val_ids) >= 2:
+            for _ in range(negative_count):
+                id_a, id_b = rng_pairs.sample(val_ids, 2)
+                file_a = rng_pairs.choice(val_files[id_a])
+                file_b = rng_pairs.choice(val_files[id_b])
+                pairs.append((os.path.join(id_a, file_a), os.path.join(id_b, file_b), False))
+        rng_pairs.shuffle(pairs)
+
+    index = {
+        "version": MS1M_INDEX_VERSION,
+        "root": root_abs,
+        "seed": seed,
+        "val_num_ids": val_num_ids,
+        "num_val_pairs": num_val_pairs,
+        "val_ids": val_ids,
+        "train_class_dirs": train_class_dirs,
+        "train_files": train_files,
+        "val_files": val_files,
+        "pairs": pairs,
+    }
+    if cache_path is not None:
+        cache_dir = os.path.dirname(os.path.abspath(cache_path))
+        os.makedirs(cache_dir, exist_ok=True)
+        with open(cache_path, "wb") as handle:
+            pickle.dump(index, handle, protocol=pickle.HIGHEST_PROTOCOL)
+    return index
+
+
+class MS1MImageFolderDataset(Dataset):
+    """MS1MV2 ImageFolder 数据集（训练集或身份互斥的验证集）"""
+
+    def __init__(self, root_dir, split: str = "train", seed: int = 2048,
+                 cache_path: str = None, val_num_ids: int = 1000,
+                 num_val_pairs: int = 6000, transform=None):
+        if split not in ("train", "val"):
+            raise ValueError(f"split 只能是 train 或 val，收到: {split}")
+        self.root_dir = os.path.abspath(root_dir)
+        self.split = split
+        self.index = build_ms1m_index(self.root_dir, seed=seed, cache_path=cache_path,
+                                      val_num_ids=val_num_ids, num_val_pairs=num_val_pairs)
+        if transform is not None:
+            self.transform = transform
+        else:
+            self.transform = transforms.Compose([
+                transforms.Resize([112, 112]),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
+            ])
+        self._build_samples()
+        self._warned_corrupt = False
+
+    def _build_samples(self) -> None:
+        """展开路径与标签，避免每次取样本时重复拼接"""
+        self.paths = []
+        self.labels = []
+        if self.split == "train":
+            self.class_dirs = list(self.index["train_class_dirs"])
+            for label, class_dir in enumerate(self.class_dirs):
+                for file_name in self.index["train_files"][class_dir]:
+                    self.paths.append(os.path.join(self.root_dir, class_dir, file_name))
+                    self.labels.append(label)
+            self.num_classes = len(self.class_dirs)
+        else:
+            self.class_dirs = list(self.index["val_ids"])
+            for label, class_dir in enumerate(self.class_dirs):
+                for file_name in self.index["val_files"][class_dir]:
+                    self.paths.append(os.path.join(self.root_dir, class_dir, file_name))
+                    self.labels.append(label)
+            self.num_classes = len(self.class_dirs)
+        self.num_images = len(self.paths)
+
+    def _load_image(self, index: int):
+        """加载图片；遇到损坏文件向后重试，全部失败返回零张量"""
+        for offset in range(6):
+            current = (index + offset) % len(self.paths)
+            try:
+                image = Image.open(self.paths[current]).convert("RGB")
+                return self.transform(image)
+            except Exception as error:  # 损坏/缺失文件
+                if not self._warned_corrupt:
+                    self._warned_corrupt = True
+                    import logging
+                    logging.warning("读取图片失败，已跳过: %s (%s)", self.paths[current], error)
+        return torch.zeros((3, 112, 112), dtype=torch.float32)
+
+    def __getitem__(self, index: int):
+        image = self._load_image(index)
+        return image, self.labels[index]
+
+    def __len__(self) -> int:
+        return len(self.paths)
