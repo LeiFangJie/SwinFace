@@ -1,0 +1,113 @@
+"""导出单文件 4 任务 ONNX 模型并做 onnxruntime 数值校验
+
+用法:
+    python export_onnx.py --config configs/config_mobilenetv2 \
+        --weight output/mobilenetv2_edge/best_model.pt \
+        --output output/mobilenetv2_edge/face_multitask.onnx
+"""
+
+import argparse
+import os
+import time
+
+import numpy as np
+import torch
+
+from model import build_model
+from utils.utils_config import get_config
+
+INPUT_NAME = "input"
+OUTPUT_NAMES = ["embedding", "age", "gender", "expression"]
+
+
+def load_state_dict_from_checkpoint(weight_path):
+    """兼容两种 checkpoint 格式：完整训练状态或纯模型权重"""
+    checkpoint = torch.load(weight_path, map_location="cpu")
+    if isinstance(checkpoint, dict) and "state_dict_model" in checkpoint:
+        return checkpoint["state_dict_model"]
+    if isinstance(checkpoint, dict) and any(k.startswith("backbone.") for k in checkpoint):
+        return checkpoint
+    raise KeyError(f"无法识别的权重文件格式: {weight_path}")
+
+
+def export_edge_onnx(cfg, weight_path, output_path, opset=13, dynamic_batch=True,
+                     device="cpu"):
+    """导出 4 任务单 ONNX 并用 onnxruntime 校验数值一致性
+
+    返回:
+        dict: onnx_path、max_abs_diff、num_params、file_size_mb、inputs、outputs
+    """
+    import onnx
+    import onnxruntime as ort
+
+    # 构建模型时禁用预训练下载（权重随后从 checkpoint 加载）
+    cfg.pretrained = False
+    model = build_model(cfg)
+    model.load_state_dict(load_state_dict_from_checkpoint(weight_path))
+    model.eval()
+    model.set_output_type("Tuple")
+
+    dummy_input = torch.randn(1, 3, cfg.img_size, cfg.img_size)
+    dynamic_axes = None
+    if dynamic_batch:
+        dynamic_axes = {INPUT_NAME: {0: "batch"}}
+        for name in OUTPUT_NAMES:
+            dynamic_axes[name] = {0: "batch"}
+
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    with torch.no_grad():
+        torch.onnx.export(
+            model, dummy_input, output_path,
+            input_names=[INPUT_NAME], output_names=OUTPUT_NAMES,
+            opset_version=opset, do_constant_folding=True,
+            dynamic_axes=dynamic_axes, verbose=False,
+            # 使用 TorchScript 导出器，避免依赖 onnxscript
+            dynamo=False)
+
+    onnx_model = onnx.load(output_path)
+    onnx.checker.check_model(onnx_model)
+
+    # onnxruntime 推理并与 PyTorch 对比
+    session = ort.InferenceSession(output_path, providers=["CPUExecutionProvider"])
+    max_abs_diff = 0.0
+    check_batches = [1, 2] if dynamic_batch else [1]
+    for batch in check_batches:
+        test_input = np.random.randn(batch, 3, cfg.img_size, cfg.img_size).astype(np.float32)
+        ort_outputs = session.run(OUTPUT_NAMES, {INPUT_NAME: test_input})
+        with torch.no_grad():
+            torch_outputs = model(torch.from_numpy(test_input))
+        for ort_value, torch_value in zip(ort_outputs, torch_outputs):
+            diff = float(np.max(np.abs(ort_value - torch_value.detach().cpu().numpy())))
+            max_abs_diff = max(max_abs_diff, diff)
+    if max_abs_diff >= 1e-4:
+        raise AssertionError(f"ONNX 与 PyTorch 输出偏差过大: {max_abs_diff}")
+
+    num_params = sum(p.numel() for p in model.parameters())
+    file_size_mb = os.path.getsize(output_path) / 1024 / 1024
+    print(f"参数总量: {num_params / 1e6:.2f}M，ONNX 大小: {file_size_mb:.2f}MB，"
+          f"最大绝对误差: {max_abs_diff:.2e}")
+    return {
+        "onnx_path": output_path,
+        "max_abs_diff": max_abs_diff,
+        "num_params": num_params,
+        "file_size_mb": file_size_mb,
+        "inputs": [INPUT_NAME],
+        "outputs": list(OUTPUT_NAMES),
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="导出 4 任务单 ONNX 模型")
+    parser.add_argument("--config", type=str, required=True)
+    parser.add_argument("--weight", type=str, required=True)
+    parser.add_argument("--output", type=str, required=True)
+    parser.add_argument("--opset", type=int, default=13)
+    parser.add_argument("--static-batch", type=int, default=None,
+                        help="导出静态 batch 大小（默认动态 batch）")
+    args = parser.parse_args()
+
+    config = get_config(args.config)
+    start = time.time()
+    info = export_edge_onnx(config, args.weight, args.output, opset=args.opset,
+                            dynamic_batch=args.static_batch is None)
+    print(f"导出完成: {info['onnx_path']}（耗时 {time.time() - start:.1f}s）")
