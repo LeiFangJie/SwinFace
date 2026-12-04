@@ -385,3 +385,66 @@ class RAFVerification(object):
         model.train()
 
 
+
+
+def _output_to_dict(output):
+    """把模型的 tuple/dict 输出统一为字典，便于按任务取用"""
+    if isinstance(output, dict):
+        return output
+    if isinstance(output, (tuple, list)) and len(output) == 4:
+        return {"Recognition": output[0], "Age": output[1],
+                "Gender": output[2], "Expression": output[3]}
+    raise TypeError(f"无法解析模型输出类型: {type(output)}")
+
+
+@torch.no_grad()
+def evaluate_utk_face(model, data_loader, device="cuda"):
+    """UTK-Face 验证：返回年龄 MAE（岁）与性别准确率"""
+    was_training = model.training
+    model.eval()
+    age_abs_sum = 0.0
+    gender_correct = 0
+    total = 0
+    for images, ages, genders in data_loader:
+        images = images.to(device)
+        ages = ages.to(device).float()
+        genders = genders.to(device)
+        outputs = _output_to_dict(model(images))
+        age_pred = outputs["Age"].float()
+        age_abs_sum += (age_pred - ages).abs().sum().item()
+        gender_correct += (outputs["Gender"].argmax(dim=1) == genders).sum().item()
+        total += images.size(0)
+    if was_training:
+        model.train()
+    total = max(total, 1)
+    return {"age_mae": age_abs_sum / total, "gender_acc": gender_correct / total}
+
+
+@torch.no_grad()
+def evaluate_raf(model, data_loader, device="cuda"):
+    """RAF-DB 验证：返回表情 loss、top-1 与 top-5 准确率"""
+    was_training = model.training
+    model.eval()
+    loss_sum = 0.0
+    acc1_sum = 0.0
+    acc5_sum = 0.0
+    total = 0
+    for images, targets in data_loader:
+        images = images.to(device)
+        targets = targets.to(device)
+        outputs = _output_to_dict(model(images))
+        logits = outputs["Expression"]
+        loss = torch.nn.functional.cross_entropy(logits, targets)
+        acc1, acc5 = compute_topk_accuracy(logits, targets, topk=(1, 5))
+        batch = images.size(0)
+        loss_sum += loss.item() * batch
+        # compute_topk_accuracy 返回百分比，这里归一化为 [0, 1] 便于综合评分
+        acc1_sum += acc1.item() / 100.0 * batch
+        acc5_sum += acc5.item() / 100.0 * batch
+        total += batch
+    if was_training:
+        model.train()
+    total = max(total, 1)
+    return {"expression_loss": loss_sum / total,
+            "expression_acc1": acc1_sum / total,
+            "expression_acc5": acc5_sum / total}
