@@ -1,0 +1,53 @@
+"""路径对验证测试：不同身份/相同身份的 1:1 对比与指标输出"""
+
+import os
+import sys
+import tempfile
+import shutil
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import torch
+import torch.nn as nn
+from PIL import Image
+from eval.verification import test_pairs
+
+
+class StubModel(nn.Module):
+    """用图片均值颜色构造固定特征的桩模型"""
+
+    def forward(self, x):
+        embedding = x.mean(dim=(2, 3)).repeat(1, 4)[:, :12]
+        return (embedding,
+                torch.zeros(x.size(0), 1),
+                torch.zeros(x.size(0), 2),
+                torch.zeros(x.size(0), 7))
+
+
+def make_img(path, color):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    Image.new("RGB", (112, 112), color).save(path)
+
+
+def main():
+    root = tempfile.mkdtemp()
+    try:
+        make_img(os.path.join(root, "a1.jpg"), (200, 10, 10))
+        make_img(os.path.join(root, "a2.jpg"), (200, 10, 10))
+        make_img(os.path.join(root, "b1.jpg"), (10, 10, 200))
+        make_img(os.path.join(root, "b2.jpg"), (10, 10, 200))
+        pairs = [(os.path.join(root, "a1.jpg"), os.path.join(root, "a2.jpg"), True),
+                 (os.path.join(root, "b1.jpg"), os.path.join(root, "b2.jpg"), True),
+                 (os.path.join(root, "a1.jpg"), os.path.join(root, "b1.jpg"), False),
+                 (os.path.join(root, "a2.jpg"), os.path.join(root, "b2.jpg"), False)] * 10
+        result = test_pairs(StubModel().eval(), pairs, batch_size=8, device="cpu")
+        assert set(result.keys()) == {"acc", "acc_std", "xnorm", "tar_far_1e-3"}
+        assert 0.0 <= result["acc"] <= 1.0
+        assert result["acc"] > 0.9, result
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print("PASS")
+
+
+if __name__ == "__main__":
+    main()

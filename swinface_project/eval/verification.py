@@ -28,14 +28,14 @@ import datetime
 import os
 import pickle
 
-import mxnet as mx
 import numpy as np
 import sklearn
 import torch
-from mxnet import ndarray as nd
+from PIL import Image
 from scipy import interpolate
 from sklearn.decomposition import PCA
 from sklearn.model_selection import KFold
+from sklearn.preprocessing import normalize
 
 
 class LFold:
@@ -148,8 +148,10 @@ def calculate_val(thresholds,
             _, far_train[threshold_idx] = calculate_val_far(
                 threshold, dist[train_set], actual_issame[train_set])
         if np.max(far_train) >= far_target:
-            f = interpolate.interp1d(far_train, thresholds, kind='slinear')
-            threshold = f(far_target)
+            # 用 np.interp 代替 scipy.interp1d：阈值扫描可能产生重复 FAR 点，
+            # 插值器会因 x 重复直接报错
+            unique_far, unique_index = np.unique(far_train, return_index=True)
+            threshold = float(np.interp(far_target, unique_far, np.asarray(thresholds)[unique_index]))
         else:
             threshold = 0.0
 
@@ -198,6 +200,11 @@ def evaluate(embeddings, actual_issame, nrof_folds=10, pca=0):
 
 @torch.no_grad()
 def load_bin(path, image_size):
+    try:
+        import mxnet as mx
+        from mxnet import ndarray as nd
+    except ImportError as error:
+        raise RuntimeError("加载 .bin 验证集需要安装 mxnet") from error
     try:
         with open(path, 'rb') as f:
             bins, issame_list = pickle.load(f)  # py2
@@ -407,3 +414,57 @@ def dumpR(data_set,
 #     else:
 #         model = nets[0]
 #         dumpR(ver_list[0], model, args.batch_size, args.target)
+
+
+@torch.no_grad()
+def test_pairs(model, pairs, batch_size=128, device="cuda", image_size=112):
+    """基于图像路径对的人脸 1:1 验证
+
+    参数:
+        model: 输出 embedding / tuple / dict 的模型（内部调用 eval 模式）
+        pairs: [(图片路径A, 图片路径B, 是否同一人), ...]
+        batch_size: 每批处理的样本对数量
+        device: 推理设备
+        image_size: 输入分辨率
+
+    返回:
+        dict: acc、acc_std、xnorm、tar_far_1e-3
+    """
+    model.eval()
+    issame_list = [bool(same) for _, _, same in pairs]
+    embeddings_list = []
+
+    for flip in (False, True):
+        embeddings = []
+        for start in range(0, len(pairs), batch_size):
+            chunk = pairs[start:start + batch_size]
+            images = []
+            for path_a, path_b, _ in chunk:
+                for path in (path_a, path_b):
+                    image = Image.open(path).convert("RGB").resize((image_size, image_size))
+                    array = np.asarray(image, dtype=np.float32).transpose(2, 0, 1)
+                    if flip:
+                        array = np.flip(array, axis=2).copy()
+                    images.append(array)
+            tensor = torch.from_numpy(np.stack(images, axis=0)).to(device)
+            output = model(tensor)
+            if isinstance(output, dict):
+                embedding = output["Recognition"]
+            elif isinstance(output, (tuple, list)):
+                embedding = output[0]
+            else:
+                embedding = output
+            embeddings.append(embedding.detach().cpu().numpy())
+        embeddings = normalize(np.concatenate(embeddings, axis=0))
+        embeddings_list.append(embeddings)
+
+    merged = normalize(embeddings_list[0] + embeddings_list[1])
+    _, _, accuracy, val, val_std, _ = evaluate(merged, issame_list, nrof_folds=10)
+
+    xnorm = float(np.mean(np.linalg.norm(embeddings_list[0], axis=1)))
+    return {
+        "acc": float(np.mean(accuracy)),
+        "acc_std": float(np.std(accuracy)),
+        "xnorm": xnorm,
+        "tar_far_1e-3": float(val),
+    }
