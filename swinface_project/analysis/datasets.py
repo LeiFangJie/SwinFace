@@ -2,6 +2,8 @@ import torch.utils.data as data
 import torch
 import numpy as np
 import os
+import pickle
+import csv
 from PIL import Image
 from torchvision import transforms
 import random
@@ -536,3 +538,182 @@ class LAPDataset(torch.utils.data.Dataset):
 
     def __len__(self):
         return len(self.image_names)
+
+
+# -----------------------------------------------------------------------------
+# UTK-Face（年龄 + 性别）与 RAF-DB（表情）数据管线
+# -----------------------------------------------------------------------------
+
+UTK_SPLIT_VERSION = 1
+UTK_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png")
+RAF_EXPRESSION_NAMES = ["Surprise", "Fear", "Disgust", "Happiness",
+                        "Sadness", "Anger", "Neutral"]
+
+
+def _parse_utk_filename(file_name: str):
+    """从 UTK-Face 文件名解析 (age, gender)，格式为 age_gender_race_timestamp.jpg"""
+    parts = file_name.split("_")
+    if len(parts) < 3:
+        return None
+    try:
+        age = int(parts[0])
+        gender = int(parts[1])
+    except ValueError:
+        return None
+    if gender not in (0, 1) or age < 0 or age > 130:
+        return None
+    return age, gender
+
+
+def build_utk_split(root_dir: str, val_ratio: float = 0.1, seed: int = 2048,
+                    cache_path: str = None, force: bool = False) -> dict:
+    """构建（或加载）UTK-Face 的按 (gender, age_bin) 分层划分
+
+    每 10 岁一个年龄桶，每个桶内随机抽取 val_ratio 比例进入验证集
+    （至少 1 张）。划分结果落盘缓存，保证跨次运行一致。
+    """
+    root_abs = os.path.abspath(root_dir)
+    if cache_path is not None and not force and os.path.exists(cache_path):
+        with open(cache_path, "rb") as handle:
+            cached = pickle.load(handle)
+        if (cached.get("version") == UTK_SPLIT_VERSION and cached.get("root") == root_abs
+                and cached.get("val_ratio") == val_ratio and cached.get("seed") == seed):
+            return cached
+
+    buckets = {}
+    for current_root, _, file_names in os.walk(root_abs):
+        for file_name in file_names:
+            if not file_name.lower().endswith(UTK_IMAGE_EXTENSIONS):
+                continue
+            parsed = _parse_utk_filename(file_name)
+            if parsed is None:
+                continue
+            age, gender = parsed
+            age = min(max(age, 1), 116)
+            bucket_key = (gender, min(age // 10, 11))
+            relative_path = os.path.relpath(os.path.join(current_root, file_name), root_abs)
+            buckets.setdefault(bucket_key, []).append((relative_path, age, gender))
+
+    rng = random.Random(seed)
+    train_items, val_items = [], []
+    for bucket_key in sorted(buckets.keys()):
+        items = buckets[bucket_key]
+        rng.shuffle(items)
+        val_count = max(1, int(len(items) * val_ratio)) if items else 0
+        val_count = min(val_count, len(items))
+        val_items.extend(items[:val_count])
+        train_items.extend(items[val_count:])
+
+    train_items.sort(key=lambda item: item[0])
+    val_items.sort(key=lambda item: item[0])
+    split = {
+        "version": UTK_SPLIT_VERSION,
+        "root": root_abs,
+        "val_ratio": val_ratio,
+        "seed": seed,
+        "train": train_items,
+        "val": val_items,
+    }
+    if cache_path is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(cache_path)), exist_ok=True)
+        with open(cache_path, "wb") as handle:
+            pickle.dump(split, handle, protocol=pickle.HIGHEST_PROTOCOL)
+    return split
+
+
+class UTKFaceAlignedDataset(torch.utils.data.Dataset):
+    """UTK-Face 已对齐 112x112 数据集（年龄回归 + 性别分类）"""
+
+    def __init__(self, root_dir, split="train", val_ratio=0.1, seed=2048,
+                 cache_path=None, transform=None):
+        if split not in ("train", "val"):
+            raise ValueError(f"split 只能是 train 或 val，收到: {split}")
+        self.root_dir = os.path.abspath(root_dir)
+        self.split = split
+        self.split_info = build_utk_split(self.root_dir, val_ratio=val_ratio,
+                                          seed=seed, cache_path=cache_path)
+        self.items = self.split_info[split]
+        if transform is not None:
+            self.transform = transform
+        else:
+            self.transform = transforms.Compose([
+                transforms.Resize([112, 112]),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
+            ])
+        self._warned_corrupt = False
+
+    def _load_image(self, index: int):
+        """加载图片；损坏文件向后重试，全部失败返回零张量"""
+        for offset in range(6):
+            relative_path = self.items[(index + offset) % len(self.items)][0]
+            try:
+                image = Image.open(os.path.join(self.root_dir, relative_path)).convert("RGB")
+                return self.transform(image)
+            except Exception as error:
+                if not self._warned_corrupt:
+                    self._warned_corrupt = True
+                    import logging
+                    logging.warning("读取 UTK 图片失败，已跳过: %s (%s)", relative_path, error)
+        return torch.zeros((3, 112, 112), dtype=torch.float32)
+
+    def __getitem__(self, index: int):
+        relative_path, age, gender = self.items[index]
+        image = self._load_image(index)
+        return (image,
+                torch.tensor([float(age)], dtype=torch.float32),
+                torch.tensor(gender, dtype=torch.long))
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+
+class RAFCSVDataset(torch.utils.data.Dataset):
+    """RAF-DB 数据集（读取官方 CSV 划分，标签 1~7 映射为 0~6）"""
+
+    def __init__(self, raf_dir, split="train", transform=None):
+        if split not in ("train", "test"):
+            raise ValueError(f"split 只能是 train 或 test，收到: {split}")
+        self.raf_dir = os.path.abspath(raf_dir)
+        self.split = split
+        csv_path = os.path.join(self.raf_dir, f"{split}_labels.csv")
+        if not os.path.exists(csv_path):
+            raise FileNotFoundError(f"RAF 标签文件不存在: {csv_path}")
+        self.items = []
+        with open(csv_path, "r", newline="", encoding="utf-8") as handle:
+            reader = csv.DictReader(handle)
+            for row in reader:
+                label = int(row["label"]) - 1
+                image_path = os.path.join(self.raf_dir, "DATASET", split,
+                                          str(label + 1), row["image"])
+                self.items.append((image_path, label))
+        if transform is not None:
+            self.transform = transform
+        else:
+            self.transform = transforms.Compose([
+                transforms.Resize([112, 112]),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
+            ])
+        self._warned_corrupt = False
+
+    def _load_image(self, index: int):
+        """加载图片；损坏文件向后重试，全部失败返回零张量"""
+        for offset in range(6):
+            image_path = self.items[(index + offset) % len(self.items)][0]
+            try:
+                image = Image.open(image_path).convert("RGB")
+                return self.transform(image)
+            except Exception as error:
+                if not self._warned_corrupt:
+                    self._warned_corrupt = True
+                    import logging
+                    logging.warning("读取 RAF 图片失败，已跳过: %s (%s)", image_path, error)
+        return torch.zeros((3, 112, 112), dtype=torch.float32)
+
+    def __getitem__(self, index: int):
+        image = self._load_image(index)
+        return image, torch.tensor(self.items[index][1], dtype=torch.long)
+
+    def __len__(self) -> int:
+        return len(self.items)
