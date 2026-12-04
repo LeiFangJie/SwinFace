@@ -1,0 +1,6 @@
+*__pycahce__
+*.pyc
+__pycache__/
+.vscode/
+.superpowers/
+swinface_project/output/
