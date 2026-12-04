@@ -1,21 +1,47 @@
-from timm.utils import accuracy, AverageMeter
-
 import logging
+import math
 import time
+
 import torch
 import torch.distributed as dist
-import math
-
-from utils.utils_logging import AverageMeter
-from torch.utils.tensorboard import SummaryWriter
 from torch import distributed
+from torch.utils.tensorboard import SummaryWriter
+
+from utils.utils_distributed_sampler import get_dist_info
+from utils.utils_logging import AverageMeter
 from .task_name import ANALYSIS_TASKS
 
+
+def compute_topk_accuracy(output, target, topk=(1, 5)):
+    """计算 top-k 准确率（百分比），返回张量列表
+
+    参数:
+        output: 模型输出 logits，形状 (N, C)
+        target: 真实标签，形状 (N,)
+        topk: 需要计算的 k 值，超过类别数时自动截断
+    """
+    max_k = min(max(topk), output.size(1))
+    _, pred = output.topk(max_k, dim=1, largest=True, sorted=True)
+    pred = pred.t()
+    correct = pred.eq(target.view(1, -1).expand_as(pred))
+    results = []
+    for k in topk:
+        k_clamped = min(k, output.size(1))
+        correct_k = correct[:k_clamped].reshape(-1).float().sum(0, keepdim=True)
+        results.append(correct_k.mul_(100.0 / target.size(0)))
+    return results
+
+
 def reduce_tensor(tensor):
+    """跨进程求平均；单进程时直接返回原张量"""
+    rank, world_size = get_dist_info()
+    if world_size == 1:
+        return tensor
     rt = tensor.clone()
     dist.all_reduce(rt, op=dist.ReduceOp.SUM)
-    rt /= dist.get_world_size()
+    rt /= world_size
     return rt
+
 
 class LimitedAvgMeter(object):
 
@@ -45,7 +71,7 @@ class LimitedAvgMeter(object):
 class CelebAVerification(object):
 
     def __init__(self, data_loader, summary_writer=None):
-        self.rank: int = distributed.get_rank()
+        self.rank: int = get_dist_info()[0]
         self.highest_acc_list = [0.0 for j in range(40)]
         self.highest_mean_acc = 0.0
         self.acc_list_corresponding_to_highest_mean_acc = []
@@ -75,7 +101,7 @@ class CelebAVerification(object):
             for j in range(40):
                 analysis_target = targets[j].cuda(non_blocking=True)
                 analysis_loss = criteria[j](analysis_outputs[j], analysis_target)
-                analysis_acc, _ = accuracy(analysis_outputs[j], analysis_target, topk=(1, 1))
+                analysis_acc, = compute_topk_accuracy(analysis_outputs[j], analysis_target, topk=(1,))
 
                 analysis_loss = reduce_tensor(analysis_loss)
                 analysis_acc = reduce_tensor(analysis_acc)
@@ -108,7 +134,7 @@ class CelebAVerification(object):
         self.limited_meter.append(mean_acc)
 
 
-        if self.rank is 0:
+        if self.rank == 0:
             self.summary_writer: SummaryWriter
 
             for j in range(40):
@@ -131,7 +157,7 @@ class CelebAVerification(object):
             logging.info(temp)
 
     def __call__(self, num_update, model):
-        #if self.rank is 0 and num_update > 0:
+        #if self.rank == 0 and num_update > 0:
         model.eval()
         self.ver_test(model, num_update)
         model.train()
@@ -140,7 +166,7 @@ class CelebAVerification(object):
 class FGNetVerification(object):
 
     def __init__(self, data_loader, summary_writer=None):
-        self.rank: int = distributed.get_rank()
+        self.rank: int = get_dist_info()[0]
         self.best_mae: float = 100.0
 
         self.data_loader = data_loader
@@ -181,7 +207,7 @@ class FGNetVerification(object):
 
         self.limited_meter.append(error_meter.avg)
 
-        if self.rank is 0:
+        if self.rank == 0:
             self.summary_writer: SummaryWriter
             self.summary_writer.add_scalar(tag="age", scalar_value=error_meter.avg, global_step=global_step)
     
@@ -192,7 +218,7 @@ class FGNetVerification(object):
 
 
     def __call__(self, num_update, model):
-        #if self.rank is 0 and num_update > 0:
+        #if self.rank == 0 and num_update > 0:
         model.eval()
         self.ver_test(model, num_update)
         model.train()
@@ -201,7 +227,7 @@ class FGNetVerification(object):
 class LAPVerification(object):
 
     def __init__(self, data_loader, summary_writer=None):
-        self.rank: int = distributed.get_rank()
+        self.rank: int = get_dist_info()[0]
         self.best_mae: float = 100.0
         self.best_E_error: float = 100.0
 
@@ -255,7 +281,7 @@ class LAPVerification(object):
 
         self.limited_meter.append(E_error_meter.avg)
 
-        if self.rank is 0:
+        if self.rank == 0:
             self.summary_writer: SummaryWriter
             self.summary_writer.add_scalar(tag="mae", scalar_value=mae_meter.avg, global_step=global_step)
             self.summary_writer.add_scalar(tag="E error", scalar_value=E_error_meter.avg, global_step=global_step)
@@ -269,7 +295,7 @@ class LAPVerification(object):
 
 
     def __call__(self, num_update, model):
-        #if self.rank is 0 and num_update > 0:
+        #if self.rank == 0 and num_update > 0:
         model.eval()
         self.ver_test(model, num_update)
         model.train()
@@ -279,7 +305,7 @@ class LAPVerification(object):
 class RAFVerification(object):
 
     def __init__(self, data_loader, summary_writer=None):
-        self.rank: int = distributed.get_rank()
+        self.rank: int = get_dist_info()[0]
         self.highest_acc1: float = 0.0
         self.highest_acc5: float = 0.0
 
@@ -308,7 +334,7 @@ class RAFVerification(object):
             expression_output = model(img)
 
             loss = criterion(expression_output, target)
-            acc1, acc5 = accuracy(expression_output, target, topk=(1, 5))
+            acc1, acc5 = compute_topk_accuracy(expression_output, target, topk=(1, 5))
 
             loss = reduce_tensor(loss)
             acc1 = reduce_tensor(acc1)
@@ -338,7 +364,7 @@ class RAFVerification(object):
 
         self.limited_meter.append(acc1_meter.avg)
         
-        if self.rank is 0:
+        if self.rank == 0:
             self.summary_writer: SummaryWriter
             self.summary_writer.add_scalar(tag="expression loss", scalar_value=loss_meter.avg, global_step=global_step)
             self.summary_writer.add_scalar(tag="expression acc1", scalar_value=acc1_meter.avg, global_step=global_step)
@@ -353,7 +379,7 @@ class RAFVerification(object):
             logging.info('[%d]10 Times Expression Acc@1-Highest: %1.5f' % (global_step, self.limited_meter.best))
 
     def __call__(self, num_update, model):
-        #if self.rank is 0 and num_update > 0:
+        #if self.rank == 0 and num_update > 0:
         model.eval()
         self.ver_test(model, num_update)
         model.train()

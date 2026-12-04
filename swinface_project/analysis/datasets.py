@@ -4,7 +4,6 @@ import numpy as np
 import os
 from PIL import Image
 from torchvision import transforms
-from timm.data.constants import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
 import random
 
 class AgeGenderDataset(torch.utils.data.Dataset):
