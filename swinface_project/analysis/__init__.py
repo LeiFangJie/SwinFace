@@ -15,9 +15,10 @@ from torchvision import transforms
 from utils.utils_distributed_sampler import DistributedSampler
 from utils.utils_distributed_sampler import get_dist_info, worker_init_fn
 
-from .datasets import AgeGenderDataset, CelebADataset, RAFDataset, FGnetDataset, ExpressionDataset, LAPDataset
+from .datasets import (AgeGenderDataset, CelebADataset, RAFDataset, FGnetDataset,
+                       ExpressionDataset, LAPDataset, UTKFaceAlignedDataset, RAFCSVDataset)
 from .samplers import SubsetRandomSampler
-from dataset import MXFaceDataset
+from dataset import MXFaceDataset, MS1MImageFolderDataset
 
 
 def build_train_transform(config):
@@ -122,3 +123,59 @@ def get_analysis_val_dataloader(data_choose, config):
 
     return data_loader_val
 
+
+
+# -----------------------------------------------------------------------------
+# 边缘端 4 任务数据工厂（单卡，无分布式采样）
+# -----------------------------------------------------------------------------
+
+def get_edge_train_dataloader(data_choose, config, local_rank=0):
+    """构建 4 任务训练 DataLoader
+
+    data_choose: "recognition" / "utk_face" / "expression"
+    """
+    os.makedirs(config.cache_dir, exist_ok=True)
+    transform = build_train_transform(config)
+    if data_choose == "recognition":
+        dataset = MS1MImageFolderDataset(
+            root_dir=config.rec, split="train", seed=config.seed,
+            cache_path=os.path.join(config.cache_dir, "ms1m_cache.pkl"),
+            val_num_ids=config.val_num_ids, num_val_pairs=config.num_val_pairs,
+            transform=transform)
+        batch_size = config.recognition_bz
+    elif data_choose == "utk_face":
+        dataset = UTKFaceAlignedDataset(
+            root_dir=config.utk_data, split="train", val_ratio=config.utk_val_ratio,
+            seed=config.seed,
+            cache_path=os.path.join(config.cache_dir, "utk_cache.pkl"),
+            transform=transform)
+        batch_size = config.age_gender_bz
+    elif data_choose == "expression":
+        dataset = RAFCSVDataset(config.raf_dir, split="train", transform=transform)
+        batch_size = config.expression_bz
+    else:
+        raise ValueError(f"未知的训练数据集: {data_choose}")
+
+    return torch.utils.data.DataLoader(
+        dataset, batch_size=batch_size, shuffle=True, drop_last=True,
+        num_workers=config.num_workers, pin_memory=True,
+        persistent_workers=config.num_workers > 0)
+
+
+def get_edge_val_dataloader(data_choose, config):
+    """构建 4 任务验证 DataLoader（utk_face / expression）"""
+    transform = build_val_transform(config)
+    if data_choose == "utk_face":
+        dataset = UTKFaceAlignedDataset(
+            root_dir=config.utk_data, split="val", val_ratio=config.utk_val_ratio,
+            seed=config.seed,
+            cache_path=os.path.join(config.cache_dir, "utk_cache.pkl"),
+            transform=transform)
+    elif data_choose == "expression":
+        dataset = RAFCSVDataset(config.raf_dir, split="test", transform=transform)
+    else:
+        raise ValueError(f"未知的验证数据集: {data_choose}")
+
+    return torch.utils.data.DataLoader(
+        dataset, batch_size=config.val_batch_size, shuffle=False, drop_last=False,
+        num_workers=0, pin_memory=True)

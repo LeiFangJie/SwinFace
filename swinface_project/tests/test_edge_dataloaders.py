@@ -1,0 +1,84 @@
+"""4 任务 DataLoader 工厂测试：三路训练集与两路验证集的形状与标签范围"""
+
+import os
+import sys
+import tempfile
+import shutil
+import csv
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import torch
+from PIL import Image
+from easydict import EasyDict as edict
+from analysis import get_edge_train_dataloader, get_edge_val_dataloader
+
+
+def make_img(path, size=(112, 112)):
+    """生成占位图片并自动创建父目录"""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    Image.new("RGB", size, (5, 6, 7)).save(path)
+
+
+def main():
+    root = tempfile.mkdtemp()
+    try:
+        rec = os.path.join(root, "rec")
+        for class_id in ["0", "1", "2"]:
+            for k in range(3):
+                make_img(os.path.join(rec, class_id, f"{k}.jpg"))
+
+        utk = os.path.join(root, "utk")
+        samples = [(5, 0), (6, 0), (7, 0), (8, 0), (9, 0),
+                   (15, 1), (16, 1), (17, 1), (18, 1), (19, 1),
+                   (25, 0), (26, 0), (27, 0), (28, 0), (29, 0),
+                   (35, 1), (36, 1), (37, 1), (38, 1), (39, 1)]
+        for i, (age, gender) in enumerate(samples):
+            make_img(os.path.join(utk, "part1", f"{age}_{gender}_0_{i}.jpg"))
+
+        raf = os.path.join(root, "raf")
+        os.makedirs(raf, exist_ok=True)
+        for split in ["train", "test"]:
+            with open(os.path.join(raf, f"{split}_labels.csv"), "w", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["image", "label"])
+                for label in [1, 7]:
+                    file_name = f"{split}_0001_aligned.jpg"
+                    make_img(os.path.join(raf, "DATASET", split, str(label), file_name), (100, 100))
+                    writer.writerow([file_name, label])
+
+        cfg = edict(rec=rec, utk_data=utk, raf_dir=raf, img_size=112,
+                    recognition_bz=2, age_gender_bz=2, expression_bz=2,
+                    val_batch_size=4, num_workers=0, seed=2048,
+                    cache_dir=os.path.join(root, "cache"),
+                    val_num_ids=1, num_val_pairs=2, utk_val_ratio=0.2,
+                    AUG_REPROB=0.0)
+
+        dl_rec = get_edge_train_dataloader("recognition", cfg)
+        images, labels = next(iter(dl_rec))
+        assert tuple(images.shape) == (2, 3, 112, 112), images.shape
+        assert labels.dtype == torch.int64
+
+        dl_utk = get_edge_train_dataloader("utk_face", cfg)
+        images, ages, genders = next(iter(dl_utk))
+        assert tuple(images.shape) == (2, 3, 112, 112)
+        assert tuple(ages.shape) == (2, 1) and ages.dtype == torch.float32
+        assert genders.dtype == torch.int64
+
+        dl_raf = get_edge_train_dataloader("expression", cfg)
+        images, labels = next(iter(dl_raf))
+        assert tuple(images.shape) == (2, 3, 112, 112) and int(labels.max()) <= 6
+
+        val_images, val_ages, val_genders = next(iter(get_edge_val_dataloader("utk_face", cfg)))
+        assert val_images.shape[1:] == (3, 112, 112)
+        assert val_ages.shape[1] == 1
+
+        val_images, val_labels = next(iter(get_edge_val_dataloader("expression", cfg)))
+        assert val_images.shape[1:] == (3, 112, 112) and int(val_labels.max()) <= 6
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    print("PASS")
+
+
+if __name__ == "__main__":
+    main()
