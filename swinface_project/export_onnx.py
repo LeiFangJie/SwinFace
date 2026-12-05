@@ -30,12 +30,15 @@ def load_state_dict_from_checkpoint(weight_path):
     raise KeyError(f"无法识别的权重文件格式: {weight_path}")
 
 
-def export_edge_onnx(cfg, weight_path, output_path, opset=13, dynamic_batch=True,
-                     device="cpu"):
+def export_edge_onnx(cfg, weight_path, output_path, opset=9, dynamic_batch=False,
+                     batch_size=1, device="cpu"):
     """导出 4 任务单 ONNX 并用 onnxruntime 校验数值一致性
 
+    默认面向边缘端：opset=9、固定 batch=1、TorchScript 原生导出器。
+
     返回:
-        dict: onnx_path、max_abs_diff、num_params、file_size_mb、inputs、outputs
+        dict: onnx_path、max_abs_diff、num_params、file_size_mb、inputs、outputs、
+              opset、static_batch
     """
     import onnx
     import onnxruntime as ort
@@ -47,7 +50,7 @@ def export_edge_onnx(cfg, weight_path, output_path, opset=13, dynamic_batch=True
     model.eval()
     model.set_output_type("Tuple")
 
-    dummy_input = torch.randn(1, 3, cfg.img_size, cfg.img_size)
+    dummy_input = torch.randn(batch_size, 3, cfg.img_size, cfg.img_size)
     dynamic_axes = None
     if dynamic_batch:
         dynamic_axes = {INPUT_NAME: {0: "batch"}}
@@ -67,12 +70,33 @@ def export_edge_onnx(cfg, weight_path, output_path, opset=13, dynamic_batch=True
     onnx_model = onnx.load(output_path)
     onnx.checker.check_model(onnx_model)
 
+    # 显式校验输入输出规格，防止导出配置漂移
+    input_dims = [d.dim_value for d in
+                  onnx_model.graph.input[0].type.tensor_type.shape.dim]
+    expected_dims = [batch_size if not dynamic_batch else 0, 3,
+                     cfg.img_size, cfg.img_size]
+    for actual, expected in zip(input_dims, expected_dims):
+        if dynamic_batch and expected == 0:
+            continue
+        if actual != expected:
+            raise AssertionError(f"ONNX 输入维度不符合预期: {input_dims}")
+    expected_outputs = {"embedding": (batch_size, 512), "age": (batch_size, 1),
+                        "gender": (batch_size, 2), "expression": (batch_size, 7)}
+    actual_output_names = [output.name for output in onnx_model.graph.output]
+    if actual_output_names != OUTPUT_NAMES:
+        raise AssertionError(f"ONNX 输出节点名不符合预期: {actual_output_names}")
+    for output in onnx_model.graph.output:
+        dims = tuple(d.dim_value for d in output.type.tensor_type.shape.dim)
+        if not dynamic_batch and dims != expected_outputs[output.name]:
+            raise AssertionError(f"ONNX 输出 {output.name} 维度异常: {dims}")
+
     # onnxruntime 推理并与 PyTorch 对比
     session = ort.InferenceSession(output_path, providers=["CPUExecutionProvider"])
     max_abs_diff = 0.0
-    check_batches = [1, 2] if dynamic_batch else [1]
-    for batch in check_batches:
-        test_input = np.random.randn(batch, 3, cfg.img_size, cfg.img_size).astype(np.float32)
+    check_batches = [1, 2] if dynamic_batch else [batch_size]
+    for check_batch in check_batches:
+        test_input = np.random.randn(check_batch, 3, cfg.img_size,
+                                     cfg.img_size).astype(np.float32)
         ort_outputs = session.run(OUTPUT_NAMES, {INPUT_NAME: test_input})
         with torch.no_grad():
             torch_outputs = model(torch.from_numpy(test_input))
@@ -85,6 +109,7 @@ def export_edge_onnx(cfg, weight_path, output_path, opset=13, dynamic_batch=True
     num_params = sum(p.numel() for p in model.parameters())
     file_size_mb = os.path.getsize(output_path) / 1024 / 1024
     print(f"参数总量: {num_params / 1e6:.2f}M，ONNX 大小: {file_size_mb:.2f}MB，"
+          f"opset: {opset}，batch: {'dynamic' if dynamic_batch else batch_size}，"
           f"最大绝对误差: {max_abs_diff:.2e}")
     return {
         "onnx_path": output_path,
@@ -93,6 +118,8 @@ def export_edge_onnx(cfg, weight_path, output_path, opset=13, dynamic_batch=True
         "file_size_mb": file_size_mb,
         "inputs": [INPUT_NAME],
         "outputs": list(OUTPUT_NAMES),
+        "opset": opset,
+        "static_batch": None if dynamic_batch else batch_size,
     }
 
 
@@ -101,13 +128,16 @@ if __name__ == "__main__":
     parser.add_argument("--config", type=str, required=True)
     parser.add_argument("--weight", type=str, required=True)
     parser.add_argument("--output", type=str, required=True)
-    parser.add_argument("--opset", type=int, default=13)
-    parser.add_argument("--static-batch", type=int, default=None,
-                        help="导出静态 batch 大小（默认动态 batch）")
+    parser.add_argument("--opset", type=int, default=9)
+    parser.add_argument("--static-batch", type=int, default=1,
+                        help="固定 batch 大小（默认 1，边缘端要求）")
+    parser.add_argument("--dynamic-batch", action="store_true",
+                        help="导出动态 batch（默认关闭）")
     args = parser.parse_args()
 
     config = get_config(args.config)
     start = time.time()
     info = export_edge_onnx(config, args.weight, args.output, opset=args.opset,
-                            dynamic_batch=args.static_batch is None)
+                            dynamic_batch=args.dynamic_batch,
+                            batch_size=args.static_batch)
     print(f"导出完成: {info['onnx_path']}（耗时 {time.time() - start:.1f}s）")
