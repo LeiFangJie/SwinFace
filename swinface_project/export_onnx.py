@@ -30,6 +30,80 @@ def load_state_dict_from_checkpoint(weight_path):
     raise KeyError(f"无法识别的权重文件格式: {weight_path}")
 
 
+def fold_recognition_head_bn(model):
+    """把识别头的 Linear + BatchNorm1d 融合为带偏置的 Linear
+
+    导出后表现为单个 Gemm，消除 OVM 不支持的 MatMul 与 1D BatchNormalization。
+    """
+    head = model.recognition_head
+    linear = head.linear
+    batch_norm = head.bn
+    if not isinstance(batch_norm, torch.nn.BatchNorm1d):
+        return
+    with torch.no_grad():
+        scale = batch_norm.weight / torch.sqrt(batch_norm.running_var + batch_norm.eps)
+        weight = linear.weight * scale.unsqueeze(1)
+        bias = batch_norm.bias - batch_norm.running_mean * scale
+        if linear.bias is not None:
+            bias = bias + linear.bias * scale
+        fused = torch.nn.Linear(linear.in_features, linear.out_features, bias=True)
+        fused.weight.copy_(weight)
+        fused.bias.copy_(bias)
+    head.linear = fused
+    head.bn = torch.nn.Identity()
+
+
+def simplify_onnx_graph(onnx_model):
+    """移除 OVM 不支持的 Constant 与 Identity 节点
+
+    Constant 节点转为 initializer；Identity 节点通过重命名输入消除。
+    """
+    from onnx import numpy_helper
+
+    graph = onnx_model.graph
+
+    # Constant -> initializer
+    kept = []
+    for node in graph.node:
+        if node.op_type == "Constant":
+            tensor = None
+            for attribute in node.attribute:
+                if attribute.name == "value":
+                    tensor = attribute.t
+            if tensor is None:
+                kept.append(node)
+                continue
+            graph.initializer.append(
+                numpy_helper.from_array(numpy_helper.to_array(tensor), node.output[0]))
+        else:
+            kept.append(node)
+    del graph.node[:]
+    graph.node.extend(kept)
+
+    # Identity 消除
+    rename = {node.output[0]: node.input[0]
+              for node in graph.node if node.op_type == "Identity"}
+    if rename:
+        def resolve(name):
+            seen = set()
+            while name in rename and name not in seen:
+                seen.add(name)
+                name = rename[name]
+            return name
+
+        for node in graph.node:
+            if node.op_type == "Identity":
+                continue
+            for index, value in enumerate(node.input):
+                node.input[index] = resolve(value)
+        for output in graph.output:
+            output.name = resolve(output.name)
+        remaining = [node for node in graph.node if node.op_type != "Identity"]
+        del graph.node[:]
+        graph.node.extend(remaining)
+    return onnx_model
+
+
 def export_edge_onnx(cfg, weight_path, output_path, opset=9, dynamic_batch=False,
                      batch_size=1, device="cpu"):
     """导出 4 任务单 ONNX 并用 onnxruntime 校验数值一致性
@@ -49,6 +123,7 @@ def export_edge_onnx(cfg, weight_path, output_path, opset=9, dynamic_batch=False
     model.load_state_dict(load_state_dict_from_checkpoint(weight_path))
     model.eval()
     model.set_output_type("Tuple")
+    fold_recognition_head_bn(model)
 
     dummy_input = torch.randn(batch_size, 3, cfg.img_size, cfg.img_size)
     dynamic_axes = None
@@ -68,6 +143,8 @@ def export_edge_onnx(cfg, weight_path, output_path, opset=9, dynamic_batch=False
             dynamo=False)
 
     onnx_model = onnx.load(output_path)
+    onnx_model = simplify_onnx_graph(onnx_model)
+    onnx.save(onnx_model, output_path)
     onnx.checker.check_model(onnx_model)
 
     # 显式校验输入输出规格，防止导出配置漂移

@@ -51,6 +51,30 @@ def main():
         assert output_shapes["age"] == [1, 1], output_shapes
         assert output_shapes["gender"] == [1, 2], output_shapes
         assert output_shapes["expression"] == [1, 7], output_shapes
+
+        # OVM(0.8) 算子表约束：不得出现 MatMul/Constant/BatchNormalization，
+        # Clip 必须为 ReLU6(min=0,max=6)，Gemm 必须 transB=1，Upsample 必须 nearest
+        allowed_ops = {"Conv", "Clip", "Concat", "Add", "Flatten", "Gemm",
+                       "GlobalAveragePool", "Upsample", "BatchNormalization"}
+        op_types = [node.op_type for node in onnx_model.graph.node]
+        assert "MatMul" not in op_types, op_types
+        assert "Constant" not in op_types, op_types
+        assert "BatchNormalization" not in op_types, op_types
+        for op_type in op_types:
+            assert op_type in allowed_ops, f"ONNX 中出现不支持算子: {op_type}"
+        for node in onnx_model.graph.node:
+            attributes = {attribute.name: attribute for attribute in node.attribute}
+            if node.op_type == "Clip":
+                assert abs(attributes["min"].f - 0.0) < 1e-9, node.name
+                assert abs(attributes["max"].f - 6.0) < 1e-9, node.name
+            elif node.op_type == "Gemm":
+                assert attributes["transB"].i == 1, node.name
+                assert abs(attributes["alpha"].f - 1.0) < 1e-9, node.name
+                assert abs(attributes["beta"].f - 1.0) < 1e-9, node.name
+            elif node.op_type == "Upsample":
+                assert attributes["mode"].s == b"nearest", node.name
+        gemm_count = op_types.count("Gemm")
+        assert gemm_count == 4, gemm_count
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("PASS")
