@@ -260,7 +260,7 @@ class DALIWarper(object):
 # MS1MV2 ImageFolder 数据管线（无 mxnet 依赖，身份互斥划分 + 索引缓存）
 # -----------------------------------------------------------------------------
 
-MS1M_INDEX_VERSION = 1
+MS1M_INDEX_VERSION = 2
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png")
 
 
@@ -285,13 +285,38 @@ def _scan_image_folder(root_dir: str):
     return entries
 
 
+def _make_recognition_pairs(ids, files, pair_count, rng):
+    """在给定身份池内生成 1:1 验证/测试对（一半正样本、一半负样本）"""
+    positive_count = pair_count // 2
+    negative_count = pair_count - positive_count
+    pairs = []
+    if not ids:
+        return pairs
+    for _ in range(positive_count):
+        identity = rng.choice(ids)
+        first, second = rng.sample(files[identity], 2)
+        pairs.append((os.path.join(identity, first), os.path.join(identity, second), True))
+    if len(ids) >= 2:
+        for _ in range(negative_count):
+            id_a, id_b = rng.sample(ids, 2)
+            file_a = rng.choice(files[id_a])
+            file_b = rng.choice(files[id_b])
+            pairs.append((os.path.join(id_a, file_a), os.path.join(id_b, file_b), False))
+    rng.shuffle(pairs)
+    return pairs
+
+
 def build_ms1m_index(root_dir: str, seed: int = 2048, cache_path: str = None,
                      val_num_ids: int = 1000, num_val_pairs: int = 6000,
+                     test_num_ids: int = 1000, test_num_pairs: int = 6000,
                      force: bool = False) -> dict:
     """构建（或从缓存加载）MS1MV2 索引
 
-    训练/验证按身份目录严格互斥划分：随机抽取 val_num_ids 个至少有 2 张图的
-    身份作为验证身份池，其余身份全部用于训练。验证对只在验证身份池内生成。
+    训练/验证/测试按身份目录严格互斥划分：
+        - val_num_ids 个身份 → 选型验证集
+        - test_num_ids 个身份 → 最终测试集
+        - 其余身份 → 训练集
+    val/test 对只在各自身份池内生成，杜绝身份泄露。
 
     参数:
         root_dir: MS1MV2 根目录（每个子目录是一个身份）
@@ -299,6 +324,8 @@ def build_ms1m_index(root_dir: str, seed: int = 2048, cache_path: str = None,
         cache_path: 缓存文件路径；None 表示不读写缓存
         val_num_ids: 验证身份数量
         num_val_pairs: 验证对总数（一半正样本、一半负样本）
+        test_num_ids: 测试身份数量
+        test_num_pairs: 测试对总数
         force: 为 True 时忽略已有缓存强制重建
     """
     root_abs = os.path.abspath(root_dir)
@@ -307,7 +334,9 @@ def build_ms1m_index(root_dir: str, seed: int = 2048, cache_path: str = None,
             cached = pickle.load(handle)
         if (cached.get("version") == MS1M_INDEX_VERSION and cached.get("root") == root_abs
                 and cached.get("seed") == seed and cached.get("val_num_ids") == val_num_ids
-                and cached.get("num_val_pairs") == num_val_pairs):
+                and cached.get("num_val_pairs") == num_val_pairs
+                and cached.get("test_num_ids") == test_num_ids
+                and cached.get("num_test_pairs") == test_num_pairs):
             return cached
 
     entries = _scan_image_folder(root_abs)
@@ -315,34 +344,28 @@ def build_ms1m_index(root_dir: str, seed: int = 2048, cache_path: str = None,
     if not entries:
         raise ValueError(f"MS1MV2 目录为空或不存在有效图片: {root_abs}")
 
-    eligible_val_ids = [name for name, files in entries if len(files) >= 2]
-    rng_split = random.Random(seed)
-    rng_split.shuffle(eligible_val_ids)
-    val_ids = eligible_val_ids[:max(0, min(val_num_ids, len(eligible_val_ids)))]
-    val_id_set = set(val_ids)
-
-    train_class_dirs = [name for name, _ in entries if name not in val_id_set]
     file_map = {name: files for name, files in entries}
+    # 只有至少含 2 张图的身份才能构造正样本对
+    eligible_ids = [name for name, files in entries if len(files) >= 2]
+    rng_split = random.Random(seed)
+    rng_split.shuffle(eligible_ids)
+
+    val_count = max(0, min(val_num_ids, len(eligible_ids)))
+    val_ids = eligible_ids[:val_count]
+    remaining_ids = eligible_ids[val_count:]
+    test_count = max(0, min(test_num_ids, len(remaining_ids)))
+    test_ids = remaining_ids[:test_count]
+    held_out = set(val_ids) | set(test_ids)
+
+    train_class_dirs = [name for name, _ in entries if name not in held_out]
     train_files = {name: file_map[name] for name in train_class_dirs}
     val_files = {name: file_map[name] for name in val_ids}
+    test_files = {name: file_map[name] for name in test_ids}
 
-    # 只在验证身份池内构造 1:1 验证对，杜绝身份泄露
-    rng_pairs = random.Random(seed + 1)
-    positive_count = num_val_pairs // 2
-    negative_count = num_val_pairs - positive_count
-    pairs = []
-    if val_ids:
-        for _ in range(positive_count):
-            identity = rng_pairs.choice(val_ids)
-            first, second = rng_pairs.sample(val_files[identity], 2)
-            pairs.append((os.path.join(identity, first), os.path.join(identity, second), True))
-        if len(val_ids) >= 2:
-            for _ in range(negative_count):
-                id_a, id_b = rng_pairs.sample(val_ids, 2)
-                file_a = rng_pairs.choice(val_files[id_a])
-                file_b = rng_pairs.choice(val_files[id_b])
-                pairs.append((os.path.join(id_a, file_a), os.path.join(id_b, file_b), False))
-        rng_pairs.shuffle(pairs)
+    val_pairs = _make_recognition_pairs(val_ids, val_files, num_val_pairs,
+                                        random.Random(seed + 1))
+    test_pairs = _make_recognition_pairs(test_ids, test_files, test_num_pairs,
+                                         random.Random(seed + 2))
 
     index = {
         "version": MS1M_INDEX_VERSION,
@@ -350,11 +373,16 @@ def build_ms1m_index(root_dir: str, seed: int = 2048, cache_path: str = None,
         "seed": seed,
         "val_num_ids": val_num_ids,
         "num_val_pairs": num_val_pairs,
+        "test_num_ids": test_num_ids,
+        "num_test_pairs": test_num_pairs,
         "val_ids": val_ids,
+        "test_ids": test_ids,
         "train_class_dirs": train_class_dirs,
         "train_files": train_files,
         "val_files": val_files,
-        "pairs": pairs,
+        "test_files": test_files,
+        "pairs": val_pairs,
+        "test_pairs": test_pairs,
     }
     if cache_path is not None:
         cache_dir = os.path.dirname(os.path.abspath(cache_path))
@@ -369,13 +397,20 @@ class MS1MImageFolderDataset(Dataset):
 
     def __init__(self, root_dir, split: str = "train", seed: int = 2048,
                  cache_path: str = None, val_num_ids: int = 1000,
-                 num_val_pairs: int = 6000, transform=None):
-        if split not in ("train", "val"):
-            raise ValueError(f"split 只能是 train 或 val，收到: {split}")
+                 num_val_pairs: int = 6000, max_images_per_id: int = None,
+                 test_num_ids: int = 1000, test_num_pairs: int = 6000,
+                 transform=None):
+        if split not in ("train", "val", "test"):
+            raise ValueError(f"split 只能是 train / val / test，收到: {split}")
         self.root_dir = os.path.abspath(root_dir)
         self.split = split
-        self.index = build_ms1m_index(self.root_dir, seed=seed, cache_path=cache_path,
-                                      val_num_ids=val_num_ids, num_val_pairs=num_val_pairs)
+        self.seed = seed
+        # None 表示使用全部图片；整数表示每个身份最多随机保留该数量
+        self.max_images_per_id = max_images_per_id
+        self.index = build_ms1m_index(
+            self.root_dir, seed=seed, cache_path=cache_path,
+            val_num_ids=val_num_ids, num_val_pairs=num_val_pairs,
+            test_num_ids=test_num_ids, test_num_pairs=test_num_pairs)
         if transform is not None:
             self.transform = transform
         else:
@@ -396,14 +431,22 @@ class MS1MImageFolderDataset(Dataset):
         if self.split == "train":
             self.class_dirs = list(self.index["train_class_dirs"])
             for label, class_dir in enumerate(self.class_dirs):
-                for file_name in self.index["train_files"][class_dir]:
+                file_names = self.index["train_files"][class_dir]
+                if (self.max_images_per_id is not None
+                        and len(file_names) > self.max_images_per_id):
+                    # 按身份抽样：用身份序号做随机种子，保证每次运行抽到同一批图
+                    rng = random.Random(self.seed + label)
+                    file_names = rng.sample(list(file_names), self.max_images_per_id)
+                for file_name in file_names:
                     self.paths.append(os.path.join(self.root_dir, class_dir, file_name))
                     self.labels.append(label)
             self.num_classes = len(self.class_dirs)
         else:
-            self.class_dirs = list(self.index["val_ids"])
+            id_key = "val_ids" if self.split == "val" else "test_ids"
+            file_key = "val_files" if self.split == "val" else "test_files"
+            self.class_dirs = list(self.index[id_key])
             for label, class_dir in enumerate(self.class_dirs):
-                for file_name in self.index["val_files"][class_dir]:
+                for file_name in self.index[file_key][class_dir]:
                     self.paths.append(os.path.join(self.root_dir, class_dir, file_name))
                     self.labels.append(label)
             self.num_classes = len(self.class_dirs)

@@ -5,18 +5,17 @@ from .task_name import ANALYSIS_TASKS
 
 import torch
 import numpy as np
-import torch.distributed as dist
 import os
 
 
 from typing import Iterable
-from functools import partial
 from torchvision import transforms
 from utils.utils_distributed_sampler import DistributedSampler
-from utils.utils_distributed_sampler import get_dist_info, worker_init_fn
+from utils.utils_distributed_sampler import get_dist_info
 
 from .datasets import (AgeGenderDataset, CelebADataset, RAFDataset, FGnetDataset,
-                       ExpressionDataset, LAPDataset, UTKFaceAlignedDataset, RAFCSVDataset)
+                       ExpressionDataset, LAPDataset, UTKFaceAlignedDataset, RAFCSVDataset,
+                       AdienceDataset, AffectNetDataset)
 from .samplers import SubsetRandomSampler
 from dataset import MXFaceDataset, MS1MImageFolderDataset
 
@@ -33,8 +32,15 @@ def build_train_transform(config):
         operations.append(transforms.ColorJitter(
             brightness=color_jitter, contrast=color_jitter,
             saturation=color_jitter, hue=0.05))
+    operations.append(transforms.Resize([image_size, image_size]))
+    # RandAugment 作用在 PIL 图像上，必须放在 ToTensor 之前
+    rand_ops = getattr(config, "AUG_RANDAUGMENT_OPS", 0)
+    if rand_ops and rand_ops > 0:
+        operations.append(transforms.RandAugment(
+            num_ops=int(rand_ops),
+            magnitude=getattr(config, "AUG_RANDAUGMENT_MAGNITUDE", 9),
+            num_magnitude_bins=getattr(config, "AUG_RANDAUGMENT_BINS", 11)))
     operations.extend([
-        transforms.Resize([image_size, image_size]),
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
     ])
@@ -150,33 +156,91 @@ def get_analysis_val_dataloader(data_choose, config):
 # 边缘端 4 任务数据工厂（单卡，无分布式采样）
 # -----------------------------------------------------------------------------
 
-def get_edge_train_dataloader(data_choose, config, local_rank=0):
+def _combine_datasets(datasets):
+    """合并同一任务的多个数据集
+
+    只有一个数据集时原样返回，保留其 transform 等属性；
+    多个数据集时用 ConcatDataset 合并，采样比例按各自样本数分配。
+    """
+    datasets = [dataset for dataset in datasets if dataset is not None]
+    if not datasets:
+        raise ValueError("没有可用的数据集")
+    if len(datasets) == 1:
+        return datasets[0]
+    return torch.utils.data.ConcatDataset(datasets)
+
+
+def _build_edge_age_gender_datasets(config, split, transform):
+    """构建年龄/性别任务的数据集列表（UTK 必选，Adience 可选）
+
+    split: "train" / "val" / "test"
+        UTK 使用按 (gender, age_bin) 的分层三方划分；
+        Adience 使用 5 折中的 3 折训练、1 折验证、1 折测试。
+    """
+    datasets = [UTKFaceAlignedDataset(
+        root_dir=config.utk_data, split=split,
+        val_ratio=getattr(config, "utk_val_ratio", 0.1),
+        test_ratio=getattr(config, "utk_test_ratio", 0.1),
+        seed=config.seed,
+        cache_path=os.path.join(config.cache_dir, "utk_cache.pkl"),
+        transform=transform)]
+    adience_dir = getattr(config, "adience_dir", None)
+    if adience_dir:
+        datasets.append(AdienceDataset(
+            adience_dir, split=split,
+            val_fold=getattr(config, "adience_val_fold", 3),
+            test_fold=getattr(config, "adience_test_fold", 4),
+            transform=transform))
+    return datasets
+
+
+def _build_edge_expression_datasets(config, split, transform):
+    """构建表情任务的数据集列表（RAF 必选，AffectNet 可选）
+
+    split: "train" / "val" / "test"
+        train/val 使用 RAF train 的分层划分；test 使用 RAF 官方 test。
+        AffectNet 直接使用同名划分。
+    """
+    datasets = [RAFCSVDataset(
+        config.raf_dir, split=split,
+        val_ratio=getattr(config, "raf_val_ratio", 0.1),
+        seed=config.seed,
+        cache_path=os.path.join(config.cache_dir, "raf_split_cache.pkl"),
+        transform=transform)]
+    affectnet_dir = getattr(config, "affectnet_dir", None)
+    if affectnet_dir:
+        datasets.append(AffectNetDataset(
+            affectnet_dir, split=split, transform=transform))
+    return datasets
+
+
+def get_edge_train_dataloader(data_choose, config):
     """构建 4 任务训练 DataLoader
 
-    data_choose: "recognition" / "utk_face" / "expression"
+    data_choose: "recognition" / "age_gender"（别名 "utk_face"）/ "expression"
     """
     os.makedirs(config.cache_dir, exist_ok=True)
     if data_choose == "recognition":
         # 识别任务不做几何形变，避免破坏对齐人脸的类内紧致度
         transform = build_recognition_transform(config)
-    else:
-        transform = build_train_transform(config)
-    if data_choose == "recognition":
         dataset = MS1MImageFolderDataset(
             root_dir=config.rec, split="train", seed=config.seed,
             cache_path=os.path.join(config.cache_dir, "ms1m_cache.pkl"),
             val_num_ids=config.val_num_ids, num_val_pairs=config.num_val_pairs,
+            test_num_ids=getattr(config, "test_num_ids", 1000),
+            test_num_pairs=getattr(config, "test_num_pairs", 6000),
+            max_images_per_id=getattr(config, "rec_max_images_per_id", None),
             transform=transform)
         batch_size = config.recognition_bz
-    elif data_choose == "utk_face":
-        dataset = UTKFaceAlignedDataset(
-            root_dir=config.utk_data, split="train", val_ratio=config.utk_val_ratio,
-            seed=config.seed,
-            cache_path=os.path.join(config.cache_dir, "utk_cache.pkl"),
-            transform=transform)
+    elif data_choose in ("age_gender", "utk_face"):
+        transform = build_train_transform(config)
+        dataset = _combine_datasets(
+            _build_edge_age_gender_datasets(config, "train", transform))
         batch_size = config.age_gender_bz
     elif data_choose == "expression":
-        dataset = RAFCSVDataset(config.raf_dir, split="train", transform=transform)
+        transform = build_train_transform(config)
+        dataset = _combine_datasets(
+            _build_edge_expression_datasets(config, "train", transform))
         batch_size = config.expression_bz
     else:
         raise ValueError(f"未知的训练数据集: {data_choose}")
@@ -194,17 +258,21 @@ def get_edge_train_dataloader(data_choose, config, local_rank=0):
         persistent_workers=num_workers > 0)
 
 
-def get_edge_val_dataloader(data_choose, config):
-    """构建 4 任务验证 DataLoader（utk_face / expression）"""
+def get_edge_val_dataloader(data_choose, config, split="val"):
+    """构建 4 任务验证 / 最终测试 DataLoader
+
+    data_choose: "age_gender"（别名 "utk_face"）/ "expression"
+    split: "val" 用于训练期选型，"test" 用于 --eval-only 的最终一次性评估。
+    """
+    if split not in ("val", "test"):
+        raise ValueError(f"split 只能是 val 或 test，收到: {split}")
     transform = build_val_transform(config)
-    if data_choose == "utk_face":
-        dataset = UTKFaceAlignedDataset(
-            root_dir=config.utk_data, split="val", val_ratio=config.utk_val_ratio,
-            seed=config.seed,
-            cache_path=os.path.join(config.cache_dir, "utk_cache.pkl"),
-            transform=transform)
+    if data_choose in ("age_gender", "utk_face"):
+        dataset = _combine_datasets(
+            _build_edge_age_gender_datasets(config, split, transform))
     elif data_choose == "expression":
-        dataset = RAFCSVDataset(config.raf_dir, split="test", transform=transform)
+        dataset = _combine_datasets(
+            _build_edge_expression_datasets(config, split, transform))
     else:
         raise ValueError(f"未知的验证数据集: {data_choose}")
 

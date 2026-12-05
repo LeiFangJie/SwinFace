@@ -1,12 +1,18 @@
 """边缘端 4 任务联合训练入口（Windows 单卡）
 
-训练集：MS1MV2（人脸识别）+ UTK-Face_aligned_112（年龄/性别）+ RAF-DB（表情）
+训练集：
+    识别    : MS1MV2（可按身份抽样控制训练时长）
+    年龄/性别: UTK-Face + Adience
+    表情    : RAF-DB + AffectNet
+
 每个 step 从三路 DataLoader 各取一个 batch 拼接后单次前向，按切片计算四类损失。
+训练总时长用 total_step 表达；各任务的等效遍数在启动时打印，便于核对数据覆盖情况。
 """
 
 import argparse
 import logging
 import os
+import time
 from types import SimpleNamespace
 
 import torch
@@ -100,12 +106,18 @@ def load_model_weights(path, model):
     return path
 
 
-def evaluate_all(model, cfg, pair_images, pair_issame, utk_loader, raf_loader, device):
+def evaluate_all(model, cfg, pair_images, pair_issame, age_loader, expr_loader, device):
     """运行四任务验证并计算综合评分"""
+    start = time.time()
     recognition = test_pairs_from_array(model, pair_images, pair_issame,
                                         batch_size=cfg.val_batch_size, device=device)
-    utk = evaluate_utk_face(model, utk_loader, device=device)
-    raf = evaluate_raf(model, raf_loader, device=device)
+    after_rec = time.time()
+    utk = evaluate_utk_face(model, age_loader, device=device)
+    after_age = time.time()
+    raf = evaluate_raf(model, expr_loader, device=device)
+    after_expr = time.time()
+    logging.info("验证耗时: 识别 %.1fs, 年龄/性别 %.1fs, 表情 %.1fs",
+                 after_rec - start, after_age - after_rec, after_expr - after_age)
     w_rec, w_gender, w_expr, w_age = cfg.score_weights
     score = (w_rec * recognition["acc"]
              + w_gender * utk["gender_acc"]
@@ -124,10 +136,19 @@ def evaluate_all(model, cfg, pair_images, pair_issame, utk_loader, raf_loader, d
     }
 
 
+def format_metrics(metrics):
+    """把验证指标格式化为单行，避免整段 dict 难以阅读"""
+    return (f"rec_acc {metrics['rec_acc']:.4f} | "
+            f"age_mae {metrics['age_mae']:.2f} | "
+            f"gender_acc {metrics['gender_acc']:.4f} | "
+            f"expr_acc1 {metrics['expr_acc1']:.4f} | "
+            f"expr_acc5 {metrics['expr_acc5']:.4f} | "
+            f"score {metrics['score']:.4f}")
+
+
 def save_checkpoint(path, model, head, optimizer, scheduler, step, best_score):
-    """保存完整可续训 checkpoint"""
+    """保存完整可续训 checkpoint（统一用 global_step 记录进度）"""
     torch.save({
-        "epoch": step,
         "global_step": step,
         "state_dict_model": model.state_dict(),
         "state_dict_softmax_fc": head.state_dict(),
@@ -152,36 +173,85 @@ def load_checkpoint(path, model, head, optimizer, scheduler):
     return int(checkpoint.get("global_step", 0)), float(checkpoint.get("best_score", -1.0))
 
 
-def build_data(cfg, include_train=True):
-    """构建数据加载器与预加载的验证图"""
+def build_data(cfg, include_train=True, eval_split="val"):
+    """构建数据加载器与预加载的验证/测试图
+
+    eval_split: 评估使用的划分，四个任务统一。
+        "val"  —— 训练期模型选择
+        "test" —— --eval-only 最终评估
+    """
     data = SimpleNamespace()
     if include_train:
         data.rec_loader = CycleLoader(get_edge_train_dataloader("recognition", cfg))
-        data.utk_loader = CycleLoader(get_edge_train_dataloader("utk_face", cfg))
-        data.raf_loader = CycleLoader(get_edge_train_dataloader("expression", cfg))
-    data.utk_val_loader = get_edge_val_dataloader("utk_face", cfg)
-    data.raf_val_loader = get_edge_val_dataloader("expression", cfg)
+        data.age_loader = CycleLoader(get_edge_train_dataloader("age_gender", cfg))
+        data.expr_loader = CycleLoader(get_edge_train_dataloader("expression", cfg))
+    data.age_val_loader = get_edge_val_dataloader("age_gender", cfg, split=eval_split)
+    data.expr_val_loader = get_edge_val_dataloader("expression", cfg, split=eval_split)
 
     ms1m_index = build_ms1m_index(
         cfg.rec, seed=cfg.seed,
         cache_path=os.path.join(cfg.cache_dir, "ms1m_cache.pkl"),
-        val_num_ids=cfg.val_num_ids, num_val_pairs=cfg.num_val_pairs)
+        val_num_ids=cfg.val_num_ids, num_val_pairs=cfg.num_val_pairs,
+        test_num_ids=getattr(cfg, "test_num_ids", 1000),
+        test_num_pairs=getattr(cfg, "test_num_pairs", 6000))
+    pair_source = ms1m_index["test_pairs"] if eval_split == "test" else ms1m_index["pairs"]
     pairs = [(os.path.join(cfg.rec, a), os.path.join(cfg.rec, b), same)
              for a, b, same in ms1m_index["pairs"]]
     assert set(ms1m_index["val_ids"]).isdisjoint(set(ms1m_index["train_class_dirs"]))
-    # 一次性把验证图读入内存，避免每次评估重复读盘造成的耗时波动
+    assert set(ms1m_index["test_ids"]).isdisjoint(set(ms1m_index["train_class_dirs"]))
+    assert set(ms1m_index["test_ids"]).isdisjoint(set(ms1m_index["val_ids"]))
+    # 一次性把评估图读入内存，避免每次评估重复读盘造成的耗时波动
     data.pair_images, data.pair_issame = load_pair_arrays(pairs, image_size=cfg.img_size)
     data.num_train_classes = len(ms1m_index["train_class_dirs"])
-    logging.info("验证图已预加载: %d 张，约 %.0f MB", data.pair_images.shape[0],
+    logging.info("评估图已预加载: %d 张，约 %.0f MB", data.pair_images.shape[0],
                  data.pair_images.nbytes / 1024 / 1024)
-    logging.info("MS1M 训练身份: %d，验证身份: %d，验证对: %d",
-                 data.num_train_classes, len(ms1m_index["val_ids"]), len(pairs))
+    logging.info("MS1M 训练身份: %d，验证身份: %d，测试身份: %d",
+                 data.num_train_classes, len(ms1m_index["val_ids"]),
+                 len(ms1m_index["test_ids"]))
+    logging.info("本次评估使用 %s 对: %d", eval_split, len(pairs))
     if include_train:
-        logging.info("UTK 训练: %d，验证: %d", len(data.utk_loader.data_loader.dataset),
-                     len(data.utk_val_loader.dataset))
-        logging.info("RAF 训练: %d，验证: %d", len(data.raf_loader.data_loader.dataset),
-                     len(data.raf_val_loader.dataset))
+        split_name = "最终测试" if eval_split == "test" else "验证"
+        logging.info("年龄/性别 训练: %d，%s: %d",
+                     len(data.age_loader.data_loader.dataset),
+                     split_name, len(data.age_val_loader.dataset))
+        logging.info("表情 训练: %d，%s: %d", len(data.expr_loader.data_loader.dataset),
+                     split_name, len(data.expr_val_loader.dataset))
     return data
+
+
+def build_training_plan(cfg, data):
+    """读取配置的总步数，并打印各任务的等效遍数
+
+    训练时长统一用步数表达：三路数据长度不同，统一 epoch 会产生歧义。
+    各任务遍数 = 总步数 × 每步取图数 ÷ 该任务数据量，仅用于启动时核对。
+    """
+    steps_per_pass = {
+        "rec": len(data.rec_loader.data_loader),
+        "age": len(data.age_loader.data_loader),
+        "expr": len(data.expr_loader.data_loader),
+    }
+    if steps_per_pass["rec"] <= 0:
+        raise ValueError("识别 DataLoader 为空，无法计算训练计划")
+    total_step = int(cfg.total_step)
+    if total_step <= 0:
+        raise ValueError(f"total_step 必须大于 0，收到: {total_step}")
+    # 保留配置中的计划总步数；--max-steps 冒烟时只缩短实际循环，
+    # 日志里的"目标遍数"仍按完整计划显示。
+    cfg.planned_total_step = total_step
+    cfg.warmup_step = max(0, int(getattr(cfg, "warmup_step", 0)))
+
+    logging.info("训练计划（共 %d 步）:", total_step)
+    logging.info("  识别    : %d 张/步，每遍 %d 步 → 约 %.1f 遍",
+                 cfg.recognition_bz, steps_per_pass["rec"],
+                 total_step / max(1, steps_per_pass["rec"]))
+    logging.info("  年龄/性别: %d 张/步，每遍 %d 步 → 约 %.1f 遍",
+                 cfg.age_gender_bz, steps_per_pass["age"],
+                 total_step / max(1, steps_per_pass["age"]))
+    logging.info("  表情    : %d 张/步，每遍 %d 步 → 约 %.1f 遍",
+                 cfg.expression_bz, steps_per_pass["expr"],
+                 total_step / max(1, steps_per_pass["expr"]))
+    logging.info("  预热    : %d 步", cfg.warmup_step)
+    return steps_per_pass
 
 
 def build_training_components(cfg, num_classes, device):
@@ -247,44 +317,101 @@ def train_step(cfg, model, head, criteria, optimizer, scheduler, scaler, batch, 
 def run_evaluation(cfg, model, head, optimizer, scheduler, data, step,
                    best_score, device):
     """执行一次完整验证，必要时保存最佳模型"""
+    # 训练步结束后梯度仍占显存；验证前清空梯度并归还缓存块，
+    # 避免训练态缓存（约 7GB）与验证分配叠加，触发系统内存回退。
+    optimizer.zero_grad(set_to_none=True)
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     model.eval()
     metrics = evaluate_all(model, cfg, data.pair_images, data.pair_issame,
-                           data.utk_val_loader, data.raf_val_loader, device)
+                           data.age_val_loader, data.expr_val_loader, device)
     model.train()
-    logging.info("验证 @step %d: %s", step, metrics)
+    logging.info("验证(val) @step %d | %s", step, format_metrics(metrics))
     if metrics["score"] > best_score:
+        previous = best_score
         best_score = metrics["score"]
         save_checkpoint(os.path.join(cfg.output, "best_model.pt"),
                         model, head, optimizer, scheduler, step, best_score)
-        logging.info("保存最佳模型（score=%.4f）", best_score)
+        if previous < 0:
+            logging.info("  ↑ 新最佳模型 score=%.4f", best_score)
+        else:
+            logging.info("  ↑ 新最佳模型 score %.4f → %.4f", previous, best_score)
+    else:
+        logging.info("  当前最佳 score %.4f，本次未提升", best_score)
     return best_score
 
 
 def train_loop(cfg, model, head, criteria, optimizer, scheduler, scaler,
-               data, start_step, best_score, device):
-    """主训练循环：循环采样、记录、验证与保存"""
-    rec_iter, utk_iter, raf_iter = iter(data.rec_loader), iter(data.utk_loader), iter(data.raf_loader)
+               data, start_step, best_score, device, steps_per_pass):
+    """主训练循环：循环采样、记录、验证与保存
+
+    每个 step 从识别/年龄性别/表情三路各取一个 batch，保持每步三路都参与，
+    因此三个任务的梯度份额稳定；各任务总遍数由数据量、batch 和 total_step 决定。
+    """
+    rec_iter = iter(data.rec_loader)
+    age_iter = iter(data.age_loader)
+    expr_iter = iter(data.expr_loader)
     last_completed = start_step - 1
-    eval_verbose = getattr(cfg, "eval_verbose", cfg.verbose)
+    log_every = getattr(cfg, "log_every_steps", 2000)
+    eval_every = getattr(cfg, "eval_every_steps", 5000)
+    save_every = getattr(cfg, "save_every_steps", 4000)
+    steps_rec = max(1, steps_per_pass["rec"])
+    steps_age = max(1, steps_per_pass["age"])
+    steps_expr = max(1, steps_per_pass["expr"])
+    # 各任务在完整计划中的目标遍数，用于日志显示"当前/目标"。
+    # 使用 planned_total_step，避免 --max-steps 冒烟时目标被压成 0。
+    planned_total = getattr(cfg, "planned_total_step", cfg.total_step)
+    target_rec = planned_total / steps_rec
+    target_age = planned_total / steps_age
+    target_expr = planned_total / steps_expr
+
+    def current_passes(step):
+        """把当前步数换算成各任务已完成的遍数（仅用于日志展示）"""
+        return ((step + 1) / steps_rec,
+                (step + 1) / steps_age,
+                (step + 1) / steps_expr)
+
+    loss_keys = ("loss", "rec", "age", "gender", "expression")
+    window_loss = {key: 0.0 for key in loss_keys}
+    window_count = 0
+    last_log_time = time.time()
+
     try:
         for step in range(start_step, cfg.total_step):
-            batch = (*next(rec_iter), *next(utk_iter), *next(raf_iter))
+            batch = (*next(rec_iter), *next(age_iter), *next(expr_iter))
             losses = train_step(cfg, model, head, criteria, optimizer, scheduler,
                                 scaler, batch, step, device)
             last_completed = step
+            for key in loss_keys:
+                window_loss[key] += losses[key]
+            window_count += 1
+            pass_rec, pass_age, pass_expr = current_passes(step)
 
-            if step % cfg.verbose == 0 or step == cfg.total_step - 1:
+            if step % log_every == 0 or step == cfg.total_step - 1:
+                now = time.time()
+                elapsed = max(now - last_log_time, 1e-6)
+                speed = window_count / elapsed
+                eta_hours = (cfg.total_step - step - 1) / max(speed, 1e-6) / 3600
+                average = {key: window_loss[key] / window_count for key in loss_keys}
+                learning_rates = scheduler.get_update_values(step)
                 logging.info(
-                    "step %d/%d loss %.4f rec %.4f age %.4f gender %.4f expr %.4f lr %.2e",
-                    step, cfg.total_step, losses["loss"], losses["rec"], losses["age"],
-                    losses["gender"], losses["expression"],
-                    scheduler.get_update_values(step)[0])
+                    "step %d/%d (%.1f%%) | 遍数 rec %.2f/%.1f age %.1f/%.1f expr %.1f/%.1f | "
+                    "loss %.4f [rec %.4f age %.4f gender %.4f expr %.4f] | "
+                    "lr backbone %.2e head %.2e | %.2f 步/秒 | ETA %.2fh",
+                    step, cfg.total_step, 100.0 * (step + 1) / cfg.total_step,
+                    pass_rec, target_rec, pass_age, target_age, pass_expr, target_expr,
+                    average["loss"], average["rec"], average["age"],
+                    average["gender"], average["expression"],
+                    learning_rates[0], learning_rates[-1], speed, eta_hours)
+                window_loss = {key: 0.0 for key in loss_keys}
+                window_count = 0
+                last_log_time = now
 
-            if step > 0 and step % cfg.save_verbose == 0:
+            if step > 0 and step % save_every == 0:
                 save_checkpoint(os.path.join(cfg.output, f"checkpoint_step_{step}.pt"),
                                 model, head, optimizer, scheduler, step, best_score)
 
-            is_eval_step = (step == start_step) or ((step + 1) % eval_verbose == 0) \
+            is_eval_step = (step == start_step) or ((step + 1) % eval_every == 0) \
                 or (step == cfg.total_step - 1)
             if is_eval_step:
                 best_score = run_evaluation(cfg, model, head, optimizer, scheduler,
@@ -292,6 +419,7 @@ def train_loop(cfg, model, head, criteria, optimizer, scheduler, scaler,
     except KeyboardInterrupt:
         logging.info("收到中断信号，保存当前状态后退出")
     finally:
+        logging.info("训练循环结束，准备保存最终 checkpoint")
         if last_completed >= 0:
             save_checkpoint(os.path.join(cfg.output, f"checkpoint_step_{last_completed}.pt"),
                             model, head, optimizer, scheduler, last_completed, best_score)
@@ -299,8 +427,8 @@ def train_loop(cfg, model, head, criteria, optimizer, scheduler, scaler,
 
 
 def run_eval_only(args, cfg, device):
-    """只加载权重并评估，避免静默使用随机权重"""
-    data = build_data(cfg, include_train=False)
+    """只加载权重并做最终评估（表情使用 RAF/AffectNet 的 test 划分）"""
+    data = build_data(cfg, include_train=False, eval_split="test")
     model = build_model(cfg).to(device)
     weight_path = resolve_eval_checkpoint(cfg.output, args.weight)
     load_model_weights(weight_path, model)
@@ -308,14 +436,12 @@ def run_eval_only(args, cfg, device):
     model.set_output_type("Tuple")
     model.eval()
     metrics = evaluate_all(model, cfg, data.pair_images, data.pair_issame,
-                           data.utk_val_loader, data.raf_val_loader, device)
-    logging.info("评估结果: %s", metrics)
+                           data.age_val_loader, data.expr_val_loader, device)
+    logging.info("最终测试集结果 @ %s | %s", weight_path, format_metrics(metrics))
 
 
 def main(args):
     cfg = get_config(args.config)
-    if args.max_steps is not None:
-        cfg.total_step = min(cfg.total_step, args.max_steps)
     os.makedirs(cfg.output, exist_ok=True)
     init_logging(0, cfg.output)
     setup_seed(seed=cfg.seed, cuda_deterministic=False)
@@ -326,6 +452,12 @@ def main(args):
         return
 
     data = build_data(cfg)
+    # 读取 total_step 并打印各任务的等效遍数，便于核对
+    steps_per_pass = build_training_plan(cfg, data)
+    # 冒烟测试时只提前停止，不改变每步三路各取一个 batch 的采样语义
+    if args.max_steps is not None:
+        cfg.total_step = min(cfg.total_step, args.max_steps)
+
     model, head, criteria, optimizer, scheduler = build_training_components(
         cfg, data.num_train_classes, device)
 
@@ -344,7 +476,7 @@ def main(args):
     model.train()
     scaler = torch.amp.GradScaler("cuda", enabled=cfg.fp16)
     train_loop(cfg, model, head, criteria, optimizer, scheduler, scaler,
-               data, start_step, best_score, device)
+               data, start_step, best_score, device, steps_per_pass)
 
 
 if __name__ == "__main__":

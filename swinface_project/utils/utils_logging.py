@@ -32,7 +32,8 @@ def init_logging(rank, models_root):
         log_root = logging.getLogger()
         log_root.setLevel(logging.INFO)
         formatter = logging.Formatter("Training: %(asctime)s-%(message)s")
-        handler_file = logging.FileHandler(os.path.join(models_root, "training.log"))
+        handler_file = logging.FileHandler(
+            os.path.join(models_root, "training.log"), encoding="utf-8")
         handler_stream = logging.StreamHandler(sys.stdout)
         handler_file.setFormatter(formatter)
         handler_stream.setFormatter(formatter)

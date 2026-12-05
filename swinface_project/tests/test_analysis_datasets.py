@@ -34,41 +34,59 @@ def main():
             f.write(b"not-an-image")          # 文件名合法但内容损坏
 
         cache = os.path.join(root, "utk_cache.pkl")
-        sp = build_utk_split(utk, val_ratio=0.2, seed=3, cache_path=cache)
-        # 4 个 (gender, age_bin) 桶，每桶 5~6 张，每桶取 1 张进验证
-        assert len(sp["val"]) == 4 and len(sp["train"]) == 17, (len(sp["train"]), len(sp["val"]))
-        assert set(p for p, _, _ in sp["train"]).isdisjoint(set(p for p, _, _ in sp["val"]))
+        sp = build_utk_split(utk, val_ratio=0.2, test_ratio=0.2, seed=3, cache_path=cache)
+        # 4 个 (gender, age_bin) 桶，每桶 5~6 张，每桶各取 1 张进 val/test
+        assert len(sp["val"]) == 4 and len(sp["test"]) == 4, (len(sp["val"]), len(sp["test"]))
+        assert len(sp["train"]) == 13, len(sp["train"])
+        train_paths = set(p for p, _, _ in sp["train"])
+        val_paths = set(p for p, _, _ in sp["val"])
+        test_paths = set(p for p, _, _ in sp["test"])
+        assert train_paths.isdisjoint(val_paths)
+        assert train_paths.isdisjoint(test_paths)
+        assert val_paths.isdisjoint(test_paths)
 
-        tr = UTKFaceAlignedDataset(utk, "train", val_ratio=0.2, seed=3, cache_path=cache)
-        va = UTKFaceAlignedDataset(utk, "val", val_ratio=0.2, seed=3, cache_path=cache)
+        tr = UTKFaceAlignedDataset(utk, "train", val_ratio=0.2, test_ratio=0.2,
+                                   seed=3, cache_path=cache)
+        va = UTKFaceAlignedDataset(utk, "val", val_ratio=0.2, test_ratio=0.2,
+                                   seed=3, cache_path=cache)
+        te = UTKFaceAlignedDataset(utk, "test", val_ratio=0.2, test_ratio=0.2,
+                                   seed=3, cache_path=cache)
         img, age, gender = tr[0]
         assert tuple(img.shape) == (3, 112, 112)
         assert tuple(age.shape) == (1,) and age.dtype == torch.float32
         assert gender.dtype == torch.long and int(gender) in (0, 1)
-        for dataset in (tr, va):              # 遍历全部样本，损坏图片必须回退不报错
+        for dataset in (tr, va, te):          # 遍历全部样本，损坏图片必须回退不报错
             for i in range(len(dataset)):
                 image, age_value, gender_value = dataset[i]
                 assert tuple(image.shape) == (3, 112, 112) and tuple(age_value.shape) == (1,)
 
-        sp2 = build_utk_split(utk, val_ratio=0.2, seed=3, cache_path=cache)
-        assert sp2["val"] == sp["val"]
+        sp2 = build_utk_split(utk, val_ratio=0.2, test_ratio=0.2, seed=3, cache_path=cache)
+        assert sp2["val"] == sp["val"] and sp2["test"] == sp["test"]
 
         raf = os.path.join(root, "raf")
         os.makedirs(raf, exist_ok=True)
         for split in ["train", "test"]:
+            count = 10 if split == "train" else 1
             with open(os.path.join(raf, f"{split}_labels.csv"), "w", newline="") as f:
                 writer = csv.writer(f)
                 writer.writerow(["image", "label"])
                 for label in [1, 7]:
-                    file_name = f"{split}_0001_aligned.jpg"
-                    make_img(os.path.join(raf, "DATASET", split, str(label), file_name), (100, 100))
-                    writer.writerow([file_name, label])
+                    for k in range(count):
+                        file_name = f"{split}_{label}_{k:04d}_aligned.jpg"
+                        make_img(os.path.join(raf, "DATASET", split, str(label), file_name),
+                                 (100, 100))
+                        writer.writerow([file_name, label])
 
-        tr_raf = RAFCSVDataset(raf, "train")
-        assert len(tr_raf) == 2
+        raf_cache = os.path.join(root, "raf_split.pkl")
+        tr_raf = RAFCSVDataset(raf, "train", cache_path=raf_cache)
+        va_raf = RAFCSVDataset(raf, "val", cache_path=raf_cache)
+        # 每类 10 张：验证留 1 张、训练留 9 张
+        assert len(tr_raf) == 18, len(tr_raf)
+        assert len(va_raf) == 2, len(va_raf)
+        assert set(p for p, _ in tr_raf.items).isdisjoint(set(p for p, _ in va_raf.items))
+        assert set(int(tr_raf[i][1]) for i in range(len(tr_raf))) == {0, 6}
         image, label = tr_raf[0]
         assert tuple(image.shape) == (3, 112, 112) and label.dtype == torch.long
-        assert set(int(tr_raf[i][1]) for i in range(2)) == {0, 6}
         assert len(RAFCSVDataset(raf, "test")) == 2
     finally:
         shutil.rmtree(root, ignore_errors=True)

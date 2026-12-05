@@ -17,8 +17,19 @@ def main():
     assert cfg.embedding_size == 512
     assert cfg.rec.endswith("ms1m-arcface")
     assert "UTK-Face_aligned_112" in cfg.utk_data
-    assert cfg.recognition_bz + cfg.age_gender_bz + cfg.expression_bz == 128
-    assert cfg.total_step == 80000 and cfg.warmup_step == 4000
+    assert cfg.adience_dir.endswith("AdienceGender")
+    assert cfg.affectnet_dir.endswith("AffectNetCustom")
+    assert cfg.rec_max_images_per_id == 10
+    assert cfg.raf_val_ratio == 0.1
+    assert cfg.AUG_RANDAUGMENT_BINS == 11
+    assert cfg.test_num_ids == 1000 and cfg.test_num_pairs == 6000
+    assert cfg.utk_test_ratio == 0.1
+    assert cfg.adience_val_fold == 3 and cfg.adience_test_fold == 4
+    assert cfg.recognition_bz + cfg.age_gender_bz + cfg.expression_bz == 140
+    assert cfg.total_step == 17216 and cfg.warmup_step == 861
+    # 训练时长统一用步数表达，不应再出现 epoch 配置
+    assert not hasattr(cfg, "epochs_rec")
+    assert not hasattr(cfg, "warmup_epochs")
 
     cfg.pretrained = False
     model = build_model(cfg)

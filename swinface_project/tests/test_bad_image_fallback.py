@@ -36,7 +36,7 @@ def main():
         make_img(os.path.join(rec, "B", "b1.jpg"), (10, 10, 220))
         ds_rec = MS1MImageFolderDataset(
             rec, split="train", seed=1, cache_path=os.path.join(root, "rec.pkl"),
-            val_num_ids=0, num_val_pairs=0)
+            val_num_ids=0, num_val_pairs=0, test_num_ids=0, test_num_pairs=0)
         bad_index = ds_rec.paths.index(os.path.join(rec, "A", "a1.jpg"))
         image, current = ds_rec._load_image(bad_index)
         assert current != bad_index, "损坏图片应回退到相邻样本"
@@ -51,10 +51,12 @@ def main():
         with open(os.path.join(utk, "11_0_0_11.jpg"), "wb") as f:
             f.write(b"bad")
         datasets = [
-            UTKFaceAlignedDataset(utk, "train", val_ratio=0.1, seed=2,
-                                  cache_path=os.path.join(root, "utk.pkl")),
-            UTKFaceAlignedDataset(utk, "val", val_ratio=0.1, seed=2,
-                                  cache_path=os.path.join(root, "utk.pkl")),
+            UTKFaceAlignedDataset(utk, "train", val_ratio=0.1, test_ratio=0.1,
+                                  seed=2, cache_path=os.path.join(root, "utk.pkl")),
+            UTKFaceAlignedDataset(utk, "val", val_ratio=0.1, test_ratio=0.1,
+                                  seed=2, cache_path=os.path.join(root, "utk.pkl")),
+            UTKFaceAlignedDataset(utk, "test", val_ratio=0.1, test_ratio=0.1,
+                                  seed=2, cache_path=os.path.join(root, "utk.pkl")),
         ]
         located = False
         for ds in datasets:
@@ -82,7 +84,8 @@ def main():
             writer.writerow(["c.jpg", 7])
         with open(os.path.join(raf, "DATASET", "train", "7", "b.jpg"), "wb") as f:
             f.write(b"bad")
-        ds_raf = RAFCSVDataset(raf, "train")
+        # 本测试只验证坏图回退，关闭 train/val 切分以保证坏图留在当前划分
+        ds_raf = RAFCSVDataset(raf, "train", val_ratio=0.0)
         image, current = ds_raf._load_image(1)
         assert current != 1
         label = ds_raf.items[current][1]

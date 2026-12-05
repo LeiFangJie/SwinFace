@@ -25,49 +25,59 @@ def main():
             for k in range(n):
                 make_img(os.path.join(root, cid, f"{k}.jpg"))
         os.makedirs(os.path.join(root, "empty"))
-        bad_path = os.path.join(root, "2", "bad.jpg")
+        # 把身份 "2" 的唯一一张图写成坏图：该身份不足 2 张，不会被 val/test 抽走
+        bad_path = os.path.join(root, "2", "0.jpg")
         with open(bad_path, "wb") as f:
             f.write(b"not-an-image")
 
         cache = os.path.join(root, "cache.pkl")
-        idx = build_ms1m_index(root, seed=7, cache_path=cache, val_num_ids=2, num_val_pairs=4)
+        index_args = dict(seed=7, cache_path=cache, val_num_ids=2, num_val_pairs=4,
+                          test_num_ids=2, test_num_pairs=2)
+        idx = build_ms1m_index(root, **index_args)
         assert len(idx["val_ids"]) == 2, idx["val_ids"]
+        assert len(idx["test_ids"]) == 2, idx["test_ids"]
         assert set(idx["val_ids"]).isdisjoint(set(idx["train_class_dirs"]))
+        assert set(idx["test_ids"]).isdisjoint(set(idx["train_class_dirs"]))
+        assert set(idx["test_ids"]).isdisjoint(set(idx["val_ids"]))
         assert "empty" not in idx["train_class_dirs"]
         assert all(len(idx["val_files"][v]) >= 2 for v in idx["val_ids"])
+        assert all(len(idx["test_files"][v]) >= 2 for v in idx["test_ids"])
         assert len(idx["pairs"]) == 4
+        assert len(idx["test_pairs"]) == 2
         assert sum(1 for p in idx["pairs"] if p[2]) == 2
-        for a, b, same in idx["pairs"]:
+        assert sum(1 for p in idx["test_pairs"] if p[2]) == 1
+        for a, b, same in idx["pairs"] + idx["test_pairs"]:
             assert os.path.exists(os.path.join(root, a))
             assert os.path.exists(os.path.join(root, b))
             assert (a.split(os.sep)[0] == b.split(os.sep)[0]) == same
 
-        idx2 = build_ms1m_index(root, seed=7, cache_path=cache, val_num_ids=2, num_val_pairs=4)
+        idx2 = build_ms1m_index(root, **index_args)
         assert idx2["val_ids"] == idx["val_ids"]
+        assert idx2["test_ids"] == idx["test_ids"]
         assert idx2["train_class_dirs"] == idx["train_class_dirs"]
 
-        ds = MS1MImageFolderDataset(root, split="train", seed=7, cache_path=cache,
-                                    val_num_ids=2, num_val_pairs=4)
-        assert ds.num_classes + len(idx["val_ids"]) == 5, ds.num_classes
+        ds = MS1MImageFolderDataset(root, split="train", **index_args)
+        assert ds.num_classes + len(idx["val_ids"]) + len(idx["test_ids"]) == 5, ds.num_classes
         assert set(ds.labels) == set(range(ds.num_classes))
         img, label = ds[0]
         assert tuple(img.shape) == (3, 112, 112) and isinstance(label, int)
 
-        ds_val = MS1MImageFolderDataset(root, split="val", seed=7, cache_path=cache,
-                                        val_num_ids=2, num_val_pairs=4)
+        ds_val = MS1MImageFolderDataset(root, split="val", **index_args)
         assert len(ds_val) == sum(len(idx["val_files"][v]) for v in idx["val_ids"])
         imgv, labelv = ds_val[0]
         assert tuple(imgv.shape) == (3, 112, 112)
 
+        ds_test = MS1MImageFolderDataset(root, split="test", **index_args)
+        assert len(ds_test) == sum(len(idx["test_files"][v]) for v in idx["test_ids"])
+        imgt, labelt = ds_test[0]
+        assert tuple(imgt.shape) == (3, 112, 112)
+
         # 损坏图片必须回退到相邻样本，不得抛异常
-        if bad_path in ds.paths:
-            img2, _ = ds[ds.paths.index(bad_path)]
-        else:
-            img2, _ = ds_val[ds_val.paths.index(bad_path)]
+        assert bad_path in ds.paths
+        img2, _ = ds[ds.paths.index(bad_path)]
         assert tuple(img2.shape) == (3, 112, 112)
 
-        idx3 = build_ms1m_index(root, seed=7, cache_path=cache, val_num_ids=2,
-                                num_val_pairs=4, force=True)
+        idx3 = build_ms1m_index(root, force=True, **index_args)
         assert idx3["root"].endswith(os.path.basename(root))
     finally:
         shutil.rmtree(root, ignore_errors=True)

@@ -39,19 +39,24 @@ def main():
         raf = os.path.join(root, "raf")
         os.makedirs(raf, exist_ok=True)
         for split in ["train", "test"]:
+            count = 10 if split == "train" else 1
             with open(os.path.join(raf, f"{split}_labels.csv"), "w", newline="") as f:
                 writer = csv.writer(f)
                 writer.writerow(["image", "label"])
                 for label in [1, 7]:
-                    file_name = f"{split}_0001_aligned.jpg"
-                    make_img(os.path.join(raf, "DATASET", split, str(label), file_name), (100, 100))
-                    writer.writerow([file_name, label])
+                    for k in range(count):
+                        file_name = f"{split}_{label}_{k:04d}_aligned.jpg"
+                        make_img(os.path.join(raf, "DATASET", split, str(label), file_name),
+                                 (100, 100))
+                        writer.writerow([file_name, label])
 
         cfg = edict(rec=rec, utk_data=utk, raf_dir=raf, img_size=112,
                     recognition_bz=2, age_gender_bz=2, expression_bz=2,
                     val_batch_size=4, num_workers=0, seed=2048,
                     cache_dir=os.path.join(root, "cache"),
-                    val_num_ids=1, num_val_pairs=2, utk_val_ratio=0.2,
+                    val_num_ids=1, num_val_pairs=2,
+                    test_num_ids=1, test_num_pairs=2,
+                    utk_val_ratio=0.2, utk_test_ratio=0.2,
                     AUG_REPROB=0.0)
 
         dl_rec = get_edge_train_dataloader("recognition", cfg)
@@ -73,8 +78,18 @@ def main():
         assert val_images.shape[1:] == (3, 112, 112)
         assert val_ages.shape[1] == 1
 
+        test_images, test_ages, test_genders = next(
+            iter(get_edge_val_dataloader("utk_face", cfg, split="test")))
+        assert test_images.shape[1:] == (3, 112, 112)
+        assert test_ages.shape[1] == 1
+
         val_images, val_labels = next(iter(get_edge_val_dataloader("expression", cfg)))
         assert val_images.shape[1:] == (3, 112, 112) and int(val_labels.max()) <= 6
+
+        # 最终测试划分（RAF test）也必须可用且标签落在 0~6
+        test_images, test_labels = next(
+            iter(get_edge_val_dataloader("expression", cfg, split="test")))
+        assert test_images.shape[1:] == (3, 112, 112) and int(test_labels.max()) <= 6
 
         # 识别任务不得使用强几何形变（spec 5.1），UTK/RAF 仍使用
         rec_ops = [type(op).__name__ for op in dl_rec.dataset.transform.transforms]
