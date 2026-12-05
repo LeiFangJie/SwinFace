@@ -17,6 +17,11 @@ from types import SimpleNamespace
 
 import torch
 
+try:
+    from tqdm import tqdm
+except ImportError:  # tqdm 可选，缺失时退回普通循环
+    tqdm = None
+
 from analysis import get_edge_train_dataloader, get_edge_val_dataloader
 from analysis.losses import AgeLoss
 from analysis.verification import evaluate_utk_face, evaluate_raf
@@ -376,8 +381,15 @@ def train_loop(cfg, model, head, criteria, optimizer, scheduler, scaler,
     window_count = 0
     last_log_time = time.time()
 
+    loop = range(start_step, cfg.total_step)
+    progress = None
+    if tqdm is not None:
+        progress = tqdm(loop, total=cfg.total_step, initial=start_step,
+                        desc="train", dynamic_ncols=True, mininterval=1.0)
+        loop = progress
+
     try:
-        for step in range(start_step, cfg.total_step):
+        for step in loop:
             batch = (*next(rec_iter), *next(age_iter), *next(expr_iter))
             losses = train_step(cfg, model, head, criteria, optimizer, scheduler,
                                 scaler, batch, step, device)
@@ -386,6 +398,12 @@ def train_loop(cfg, model, head, criteria, optimizer, scheduler, scaler,
                 window_loss[key] += losses[key]
             window_count += 1
             pass_rec, pass_age, pass_expr = current_passes(step)
+            if progress is not None:
+                progress.set_postfix(
+                    loss=f"{losses['loss']:.3f}",
+                    rec=f"{losses['rec']:.2f}",
+                    lr=f"{scheduler.get_update_values(step)[-1]:.1e}",
+                    refresh=False)
 
             if step % log_every == 0 or step == cfg.total_step - 1:
                 now = time.time()
@@ -419,6 +437,8 @@ def train_loop(cfg, model, head, criteria, optimizer, scheduler, scaler,
     except KeyboardInterrupt:
         logging.info("收到中断信号，保存当前状态后退出")
     finally:
+        if progress is not None:
+            progress.close()
         logging.info("训练循环结束，准备保存最终 checkpoint")
         if last_completed >= 0:
             save_checkpoint(os.path.join(cfg.output, f"checkpoint_step_{last_completed}.pt"),
