@@ -73,6 +73,9 @@ def main():
                 assert abs(attributes["beta"].f - 1.0) < 1e-9, node.name
             elif node.op_type == "Upsample":
                 assert attributes["mode"].s == b"nearest", node.name
+            elif node.op_type == "Conv":
+                kernel_shape = list(attributes["kernel_shape"].ints)
+                assert max(kernel_shape) <= 3, (node.name, kernel_shape)
         gemm_count = op_types.count("Gemm")
         assert gemm_count == 4, gemm_count
     finally:

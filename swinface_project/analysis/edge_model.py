@@ -93,7 +93,11 @@ class YOLOPANNeck(nn.Module):
 
 
 class RecognitionHead(nn.Module):
-    """人脸识别头：Conv1x1 降维 + GDConv 全局深度卷积 + Linear 输出 512 维"""
+    """人脸识别头：1x1 降维 + 3x3 深度卷积 + 全局平均池化 + Linear
+
+    采用 3x3 深度卷积替代 7x7 GDConv，保证所有卷积核不超过 3x3，
+    满足边缘 NPU（OVM 算子表）的加速约束。
+    """
 
     def __init__(self, in_ch: int = 1280, embedding_size: int = 512):
         super().__init__()
@@ -102,18 +106,21 @@ class RecognitionHead(nn.Module):
             nn.BatchNorm2d(embedding_size),
             nn.ReLU6(inplace=True),
         )
-        # 全局深度卷积（GDConv），输入为 7x7 时输出 1x1
-        self.gdconv = nn.Sequential(
-            nn.Conv2d(embedding_size, embedding_size, kernel_size=7, stride=1,
-                      padding=0, groups=embedding_size, bias=False),
+        # 3x3 深度卷积：保留局部空间信息，且落在 NPU 3x3 加速路径
+        self.depthwise = nn.Sequential(
+            nn.Conv2d(embedding_size, embedding_size, kernel_size=3, stride=1,
+                      padding=1, groups=embedding_size, bias=False),
             nn.BatchNorm2d(embedding_size),
+            nn.ReLU6(inplace=True),
         )
+        self.pool = nn.AdaptiveAvgPool2d((1, 1))
         self.linear = nn.Linear(embedding_size, embedding_size, bias=False)
         self.bn = nn.BatchNorm1d(embedding_size, eps=2e-5)
 
     def forward(self, c5: torch.Tensor) -> torch.Tensor:
         x = self.reduce(c5)
-        x = self.gdconv(x)
+        x = self.depthwise(x)
+        x = self.pool(x)
         x = torch.flatten(x, 1)
         x = self.linear(x)
         return self.bn(x)

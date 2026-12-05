@@ -27,7 +27,7 @@
 ## 2. 目标、非目标与反目标
 
 ### 目标（Goals）
-1. **模型轻量化与边缘算子友好**：仅使用标准卷积（Conv2d / Depthwise Conv2d / Pointwise Conv2d）、BatchNorm、ReLU6、Nearest 上采样（`Upsample(scale_factor=2, mode="nearest")`）、Concat、AdaptiveAvgPool2d（导出为 GlobalAveragePool）、Flatten、Linear（导出为 Gemm）算子；不含任何注意力机制、Transformer、LayerNorm、Bilinear/Bicubic 插值。
+1. **模型轻量化与边缘算子友好**：仅使用标准卷积（Conv2d / Depthwise Conv2d / Pointwise Conv2d，**卷积核不超过 3×3**）、BatchNorm、ReLU6、Nearest 上采样（`Upsample(scale_factor=2, mode="nearest")`）、Concat、AdaptiveAvgPool2d（导出为 GlobalAveragePool）、Flatten、Linear（导出为 Gemm）算子；不含任何注意力机制、Transformer、LayerNorm、Bilinear/Bicubic 插值。
 2. **输入与输出规格明确**：输入 `[B, 3, 112, 112]` RGB 归一化至 `[-1, 1]`；单次前向输出 `embedding [B, 512]`、`age [B, 1]`、`gender [B, 2]`、`expression [B, 7]`。
 3. **数据集完全本地可用且防泄露**：三个数据集均要有清晰的训练/验证划分（特别是 MS1MV2 严格按身份 ID 划分训练与验证，杜绝身份泄露），并具备索引缓存以消除重复全盘扫描耗时。
 4. **Windows 单卡可稳定开跑且零额外安装包**：完全移除对 `timm`、`mxnet`、`pandas` 与 Linux `nccl` 的硬依赖，在当前 `miniforge/insightface` 环境中直接可训练、可验证、可断点续训、可导出 ONNX 并完成 ONNXRuntime 一致性校验。
@@ -50,7 +50,7 @@
 
 前期讨论并评估了三个架构方案：
 - **方案 A：极简单尺度 4-Head**：MobileNetV2 输出单尺度 `7×7×1280`，4 个 Head 直接接在最后一层。优点是体积最小（~2.8M），缺点是年龄与表情无法利用浅中层局部纹理（皱纹、嘴角、眼部细节）。
-- **方案 B（用户已选）：YOLO 风格轻量 FPN+PAN 颈部（Nearest 上采样 + 步长卷积下采样）+ 4 个解耦 Head**：MobileNetV2 提取多尺度特征 `C3/C4/C5`，经过经典的 YOLO 风格自顶向下（FPN，`nearest` 上采样）与自底向上（PAN，步长卷积下采样）双向纯卷积融合，输出 `P4_out [14×14]` 与 `P5_out [7×7]` 供人脸分析解耦 Head 使用，同时人脸识别 Head 直接从深层 `C5` 走 MobileFaceNet 风格的 GDConv 分支。兼顾边缘端纯卷积零注意力约束与多任务（尤其细粒度表情/年龄）精度，参数量约 ~4.1M。
+- **方案 B（用户已选）：YOLO 风格轻量 FPN+PAN 颈部（Nearest 上采样 + 步长卷积下采样）+ 4 个解耦 Head**：MobileNetV2 提取多尺度特征 `C3/C4/C5`，经过经典的 YOLO 风格自顶向下（FPN，`nearest` 上采样）与自底向上（PAN，步长卷积下采样）双向纯卷积融合，输出 `P4_out [14×14]` 与 `P5_out [7×7]` 供人脸分析解耦 Head 使用，同时人脸识别 Head 直接从深层 `C5` 走 `1×1 降维 + 3×3 深度卷积 + GAP` 分支。兼顾边缘端纯卷积零注意力约束与多任务（尤其细粒度表情/年龄）精度，参数量约 ~4.0M。
 - **方案 C：保留原版 `ModelBox` 四段式仅去 CBAM**：改动小但保留了臃肿的 `512→512` 连续全连接层，不符合 YOLO 风格轻量化多头设计且导出 ONNX 不直观。
 
 **结论**：采用 **方案 B**。
@@ -97,9 +97,9 @@
 
 1. **人脸识别头（RecognitionHead）** — 独立走 Backbone 深层 `C5 [B, 1280, 7, 7]`（保护身份特征免受分析任务冲突，并保留空间位置敏感性）：
    - `Conv1×1(1280→512, bias=False) + BN2d + ReLU6` → `[B, 512, 7, 7]`
-   - `GDConv`（Global Depthwise Conv：`Conv2d(512, 512, kernel_size=7, stride=1, padding=0, groups=512, bias=False) + BN2d`）→ `[B, 512, 1, 1]`
-   - `Flatten(1)` → `Linear(512→512, bias=False) + BN1d(512, eps=2e-5)` → 输出 `embedding [B, 512]`
-   - 说明：与 ArcFace / MobileFaceNet 惯例一致，推理输出的 `embedding` 为 BN 后 512 维特征（计算余弦相似度时由下游或验证代码做 L2 归一化；训练时 `PartialFC` 内部也会做 `F.normalize`）。
+   - `DWConv3×3(512, groups=512, padding=1, bias=False) + BN2d + ReLU6` → `[B, 512, 7, 7]`（替代原 7×7 GDConv，满足 OVM “卷积核不超过 3×3 才可被 NPU 加速”的约束）
+   - `AdaptiveAvgPool2d(1, 1) → Flatten(1)` → `Linear(512→512, bias=False) + BN1d(512, eps=2e-5)` → 输出 `embedding [B, 512]`
+   - 说明：与 ArcFace / MobileFaceNet 惯例一致，推理输出的 `embedding` 为 BN 后 512 维特征（计算余弦相似度时由下游或验证代码做 L2 归一化；训练时 `PartialFC` 内部也会做 `F.normalize`）。导出时 `Linear + BN1d` 会融合为带偏置的单个 `Gemm`。
 
 2. **年龄回归头（AgeHead）** — 接 `P5_out [B, 512, 7, 7]`（经 FPN+PAN 双向融合后的全尺度语义+肤质细节特征）：
    - `DWConv3×3(512, s=1) + BN + ReLU6 + Conv1×1(512→256) + BN + ReLU6`
@@ -202,15 +202,18 @@
 
 ## 7. 推理与单 ONNX 导出设计
 
-### 7.1 单 ONNX 导出（扩展 `swinface_project/torch2onnx.py`）
-- 保留原 backbone 导出路径兼容，同时支持导出完整 4 任务 `EdgeMultiTaskFaceNet`（默认模式）：
-  - 命令示例：`python torch2onnx.py --config configs/config_mobilenetv2 --weight output/mobilenetv2_edge/best_model.pt --output output/mobilenetv2_edge/face_multitask.onnx --opset 13`
+### 7.1 单 ONNX 导出（`swinface_project/export_onnx.py`）
+- 导出完整 4 任务 `EdgeMultiTaskFaceNet` 为单个 ONNX 文件：
+  - 命令示例：`python export_onnx.py --config configs/config_mobilenetv2 --weight output/mobilenetv2_edge/best_model.pt --output output/mobilenetv2_edge/face_multitask.onnx`
   - 使用固定输入预处理规范：`RGB, 112×112, (x / 255.0 - 0.5) / 0.5`，`NCHW float32`。
-  - 导出参数：默认 `opset=13`（边缘 NPU 工具链兼容性最好，支持命令行指定 11~17），默认开启动态 batch（可加 `--static-batch 1` 导出静态 `batch=1` 供 NPU 离线编译使用）。
-  - 导出后自动执行 **3 项校验**：
+  - **默认导出参数（面向 OVM 边缘工具链）**：`opset=9`、固定 `batch=1`、TorchScript 原生导出器（`dynamo=False`，不依赖 `onnxscript`）。如需动态 batch 显式加 `--dynamic-batch`。
+  - **导出前处理**：识别头的 `Linear + BatchNorm1d` 融合为带偏置的单个 `Gemm`（数学恒等）。
+  - **导出后图简化**：`Constant` 节点转为 initializer，`Identity` 节点通过重命名消除，保证图中只剩 OVM 支持的算子。
+  - 导出后自动执行 **4 项校验**：
     1. `onnx.checker.check_model` 结构校验；
-    2. `onnxruntime.InferenceSession` 运行随机与真实样例图像推理，确认输出节点名与形状严格为 `embedding (B,512)`、`age (B,1)`、`gender (B,2)`、`expression (B,7)`；
-    3. 对比 PyTorch `eval()` 与 ONNXRuntime 输出的数值误差（断言 `max_abs_diff < 1e-4`），并打印模型参数量、ONNX 文件大小与单次推理耗时。
+    2. `validate_ovm_graph` 算子白名单与参数校验（详见 7.3 节）；
+    3. `onnxruntime.InferenceSession` 推理，确认输入 `[1,3,112,112]` 与输出节点名、形状严格为 `embedding [1,512]`、`age [1,1]`、`gender [1,2]`、`expression [1,7]`；
+    4. 对比 PyTorch `eval()` 与 ONNXRuntime 输出的数值误差（断言 `max_abs_diff < 1e-4`），并打印模型参数量、ONNX 文件大小。
 
 ### 7.2 单图推理脚本（扩展 `swinface_project/inference.py`）
 - 支持指定 `--backend pytorch` 或 `--backend onnx`，读取单张人脸图（如 `test.jpg`），统一执行 `112×112` 预处理与一次前向推理，直观打印：
@@ -218,6 +221,32 @@
   - 预测年龄（岁）
   - 预测性别（Male / Female 及置信度）
   - 预测表情（7 类中文/英文标签及置信度）
+
+### 7.3 OVM 算子兼容性核对（Version 0.8 算子表）
+
+目标边缘工具链只支持下表列出的 ONNX 算子（opset 9）。导出流程必须在 `validate_ovm_graph` 中通过以下全部约束，任一不满足即报错终止：
+
+| 本模型使用的算子 | OVM 对应算子 | 约束 | 本模型实际情况 |
+| :--- | :--- | :--- | :--- |
+| `Conv` | OP_CONV | `group=1` 或 `group=C`；核大于 5×5 次优，group conv 仅 3×3 可被 NPU 加速 | 47 个 1×1 普通卷积 + 27 个 3×3 深度卷积 + 1 个 3×3 普通卷积，**无大于 3×3 的卷积** |
+| `Clip` | OP_RELU6 | `min=0, max=6` | 58 个，全部 `min=0.0, max=6.0` |
+| `Gemm` | OP_FULLYCONNECTED | `TransA=0, TransB=1, Alpha=1.0, Beta=1.0`，维度不超过 32K | 4 个（识别/年龄/性别/表情），全部 `transB=1, alpha=1.0, beta=1.0`，最大维度 512 |
+| `Upsample` | OP_UPSAMPLE | 仅 nearest | 2 个，全部 `mode=nearest`（`scale_factor=2`） |
+| `Concat` | OP_CONCAT | — | 4 个 |
+| `Add` | OP_ADD | — | 10 个（MobileNetV2 残差连接） |
+| `Flatten` | OP_FLATTEN | — | 4 个 |
+| `GlobalAveragePool` | OP_GLOBAL_AVGPOOL | — | 4 个 |
+
+**导出时被消除、最终图中不存在的算子**：
+
+| 原始来源 | 处理方式 | 原因 |
+| :--- | :--- | :--- |
+| `MatMul`（识别头无偏置 `Linear`） | 与 `BatchNorm1d` 融合为带偏置 `Linear` → 导出为 `Gemm` | OVM 仅支持 `Gemm`，不支持 `MatMul` |
+| `BatchNormalization`（识别头 BN1d） | 同上融合进 `Linear`；其余 Conv+BN 由 PyTorch 导出器自动融合 | 最终图中 BN 数量为 0 |
+| `Constant`（Upsample 的 scales） | 转为 initializer | OVM 算子表不含 `Constant` |
+| `Identity`（PyTorch 融合权重时产生的别名节点） | 重命名输入后删除 | OVM 算子表不含 `Identity` |
+
+> 说明：`Upsample` 在 opset 9 下导出，PyTorch 会给出 “opset 11 之前插值行为可能不一致” 的通用警告。本模型上采样为整数倍 `nearest`，实测 ONNXRuntime 与 PyTorch 输出最大误差 `< 1e-6`，数值一致。转换时需确认目标工具链接受 opset 9 的 `Upsample`（`scales` 作为输入）。
 
 ---
 
@@ -241,7 +270,7 @@
 | `swinface_project/partial_fc.py` | 修改 | 兼容单卡非分布式模式，修复 `PartialFC` / `PartialFCAdamW` 参数组索引假设，支持单卡高效全类/采样 margin softmax |
 | `swinface_project/utils/utils_callbacks.py` | 修改 | 兼容单卡与可配置任务列表（4 任务或原版 42 任务），支持 MS1M 验证对回调 |
 | `swinface_project/train.py` | 修改 | 支持单卡 Windows 直接运行（同时保留 Linux DDP 兼容），适配 4 任务训练循环、checkpoint 保存/续训与 `best_model.pt` |
-| `swinface_project/torch2onnx.py` | 修改 | 支持导出完整 4 任务单 ONNX 模型、动态/静态 batch、修复 `np.float` 并内置 ONNXRuntime 数值校验 |
+| `swinface_project/export_onnx.py` | 新增 | 导出 opset9 / 固定 batch1 单 ONNX，融合 Linear+BN，简化 Constant/Identity，并执行 OVM 算子校验 |
 | `swinface_project/inference.py` | 修改 | 支持 PyTorch 与 ONNX 双后端单次前向推理 4 任务结果展示 |
 
 ---

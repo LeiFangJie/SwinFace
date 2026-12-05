@@ -19,6 +19,44 @@ from utils.utils_config import get_config
 INPUT_NAME = "input"
 OUTPUT_NAMES = ["embedding", "age", "gender", "expression"]
 
+# OVM 0.8 支持的 ONNX 算子白名单（详见设计文档 7.3 节）
+OVM_SUPPORTED_OPS = {
+    "Gemm", "Relu", "Prelu", "Sigmoid", "Add", "Flatten", "Concat",
+    "BatchNormalization", "Softmax", "Upsample", "LpNormalization",
+    "Reshape", "LeakyRelu", "Clip", "SpaceToDepth", "Conv", "MaxPool",
+    "AveragePool", "Transpose", "Slice", "GlobalMaxPool",
+    "GlobalAveragePool", "ConvTranspose", "Round", "Mul", "Pad",
+}
+
+
+def validate_ovm_graph(onnx_model):
+    """校验 ONNX 图满足 OVM 算子表约束，不满足直接报错"""
+    unsupported = sorted({node.op_type for node in onnx_model.graph.node}
+                         - OVM_SUPPORTED_OPS)
+    if unsupported:
+        raise AssertionError(f"ONNX 中存在 OVM 不支持的算子: {unsupported}")
+
+    for node in onnx_model.graph.node:
+        attributes = {attribute.name: attribute for attribute in node.attribute}
+        if node.op_type == "Conv":
+            kernel_shape = list(attributes["kernel_shape"].ints)
+            if max(kernel_shape) > 3:
+                raise AssertionError(
+                    f"卷积核超过 3x3（NPU 无法加速）: {node.name} {kernel_shape}")
+        elif node.op_type == "Clip":
+            if abs(attributes["min"].f) > 1e-9 or abs(attributes["max"].f - 6.0) > 1e-9:
+                raise AssertionError(f"Clip 必须为 ReLU6(min=0,max=6): {node.name}")
+        elif node.op_type == "Gemm":
+            if attributes.get("transB") is None or attributes["transB"].i != 1:
+                raise AssertionError(f"Gemm 必须 transB=1: {node.name}")
+            alpha = attributes["alpha"].f if "alpha" in attributes else 1.0
+            beta = attributes["beta"].f if "beta" in attributes else 1.0
+            if abs(alpha - 1.0) > 1e-9 or abs(beta - 1.0) > 1e-9:
+                raise AssertionError(f"Gemm 的 alpha/beta 必须为 1.0: {node.name}")
+        elif node.op_type == "Upsample":
+            if attributes["mode"].s != b"nearest":
+                raise AssertionError(f"Upsample 必须为 nearest: {node.name}")
+
 
 def load_state_dict_from_checkpoint(weight_path):
     """兼容两种 checkpoint 格式：完整训练状态或纯模型权重"""
@@ -146,6 +184,9 @@ def export_edge_onnx(cfg, weight_path, output_path, opset=9, dynamic_batch=False
     onnx_model = simplify_onnx_graph(onnx_model)
     onnx.save(onnx_model, output_path)
     onnx.checker.check_model(onnx_model)
+    # OVM 校验仅针对 opset9 导出；opset11+ 会使用 Resize 等通用算子
+    if opset <= 9:
+        validate_ovm_graph(onnx_model)
 
     # 显式校验输入输出规格，防止导出配置漂移
     input_dims = [d.dim_value for d in

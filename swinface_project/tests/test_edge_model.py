@@ -54,6 +54,11 @@ def main():
 
     num_params = sum(p.numel() for p in model.parameters())
     assert 2_000_000 < num_params < 8_000_000, num_params
+
+    # OVM 约束：卷积核超过 3x3 无法被 NPU 加速
+    for name, module in model.named_modules():
+        if isinstance(module, nn.Conv2d):
+            assert max(module.kernel_size) <= 3, f"卷积核超过 3x3: {name} {module.kernel_size}"
     print("PASS", num_params)
 
 
