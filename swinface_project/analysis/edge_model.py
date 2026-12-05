@@ -199,7 +199,6 @@ def build_edge_model(cfg):
     backbone = get_model(
         cfg.network,
         num_features=cfg.embedding_size,
-        width_mult=getattr(cfg, "width_mult", 1.0),
         pretrained=getattr(cfg, "pretrained", True),
     )
     return EdgeMultiTaskFaceNet(backbone, embedding_size=cfg.embedding_size)

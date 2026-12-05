@@ -44,6 +44,11 @@ def build_train_transform(config):
     return transforms.Compose(operations)
 
 
+def _resolve_num_workers(config, key, default=0):
+    """读取 DataLoader 子进程数，兼容缺少 num_workers 的旧配置文件"""
+    return getattr(config, key, getattr(config, "num_workers", default))
+
+
 def build_recognition_transform(config):
     """人脸识别训练增强（仅水平翻转 + 轻量色彩抖动，不做几何形变）"""
     image_size = getattr(config, "img_size", 112)
@@ -100,7 +105,7 @@ def get_analysis_train_dataloader(data_choose, config, local_rank) -> Iterable:
     data_loader_train = torch.utils.data.DataLoader(
         dataset_train, sampler=sampler_train,
         batch_size=batch_size,
-        num_workers=getattr(config, "train_num_workers", config.num_workers),
+        num_workers=_resolve_num_workers(config, "train_num_workers", 0),
         pin_memory=getattr(config, "train_pin_memory", True),
         drop_last=True,
     )
@@ -132,7 +137,7 @@ def get_analysis_val_dataloader(data_choose, config):
         dataset_val, sampler=sampler_val,
         batch_size=config.val_batch_size,
         shuffle=False,
-        num_workers=getattr(config, "val_num_workers", 0),
+        num_workers=_resolve_num_workers(config, "val_num_workers", 0),
         pin_memory=getattr(config, "val_pin_memory", True),
         drop_last=False
     )

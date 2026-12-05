@@ -28,8 +28,7 @@ config.output = os.path.join(PROJECT_DIR, "output", "mobilenetv2_edge")
 
 config.network = "mobilenetv2"
 config.embedding_size = 512
-config.width_mult = 1.0
-config.pretrained = True          # 使用 ImageNet 预训练主干
+config.pretrained = True          # 使用 ImageNet 预训练主干（宽度固定 1.0）
 
 # -----------------------------------------------------------------------------
 # 数据加载与划分

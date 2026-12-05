@@ -4,6 +4,7 @@
 线性 Warmup + 余弦退火策略，便于在 Windows 单卡环境直接运行。
 """
 
+import logging
 import math
 
 
@@ -28,6 +29,8 @@ class CosineWarmupScheduler:
         self.warmup_ratio = warmup_lr / max_base_lr if max_base_lr > 0 else 0.0
         self.min_ratio = min_lr / max_base_lr if max_base_lr > 0 else 0.0
         self.last_step = -1
+        # 构造时立即把优化器置为 warmup 起点，避免第一步使用完整 base lr
+        self.step_update(0)
 
     def _scale(self, step: int) -> float:
         """计算第 step 步相对基准学习率的缩放系数"""
@@ -63,7 +66,12 @@ class CosineWarmupScheduler:
         }
 
     def load_state_dict(self, state_dict: dict) -> None:
-        """恢复调度器状态"""
+        """恢复调度器状态；旧格式（如 timm）状态无法识别时沿用当前配置"""
+        required = {"base_lrs", "warmup_steps", "num_steps",
+                    "warmup_ratio", "min_ratio"}
+        if not required.issubset(state_dict):
+            logging.warning("调度器状态格式不兼容（可能来自旧版 timm），沿用当前配置")
+            return
         self.base_lrs = list(state_dict["base_lrs"])
         self.warmup_steps = state_dict["warmup_steps"]
         self.num_steps = state_dict["num_steps"]

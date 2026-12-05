@@ -29,6 +29,31 @@ OVM_SUPPORTED_OPS = {
 }
 
 
+def _check_conv(attributes, initializer_shapes, node):
+    """Conv 约束：核不超过 3x3，group 只能是 1 或输出通道数（深度卷积）"""
+    kernel_shape = [int(value) for value in attributes["kernel_shape"].ints]
+    if max(kernel_shape) > 3:
+        raise AssertionError(f"卷积核超过 3x3（NPU 无法加速）: {node.name} {kernel_shape}")
+    group = attributes["group"].i if "group" in attributes else 1
+    if group != 1:
+        weight_shape = initializer_shapes.get(node.input[1])
+        if weight_shape is None or group != weight_shape[0]:
+            raise AssertionError(f"Conv 的 group 只能为 1 或 C: {node.name} group={group}")
+
+
+def _check_gemm(attributes, node):
+    """Gemm 约束：TransA=0、TransB=1、Alpha=Beta=1.0"""
+    if attributes.get("transB") is None or attributes["transB"].i != 1:
+        raise AssertionError(f"Gemm 必须 transB=1: {node.name}")
+    trans_a = attributes["transA"].i if "transA" in attributes else 0
+    if trans_a != 0:
+        raise AssertionError(f"Gemm 必须 transA=0: {node.name}")
+    alpha = attributes["alpha"].f if "alpha" in attributes else 1.0
+    beta = attributes["beta"].f if "beta" in attributes else 1.0
+    if abs(alpha - 1.0) > 1e-9 or abs(beta - 1.0) > 1e-9:
+        raise AssertionError(f"Gemm 的 alpha/beta 必须为 1.0: {node.name}")
+
+
 def validate_ovm_graph(onnx_model):
     """校验 ONNX 图满足 OVM 算子表约束，不满足直接报错"""
     unsupported = sorted({node.op_type for node in onnx_model.graph.node}
@@ -36,23 +61,17 @@ def validate_ovm_graph(onnx_model):
     if unsupported:
         raise AssertionError(f"ONNX 中存在 OVM 不支持的算子: {unsupported}")
 
+    initializer_shapes = {initializer.name: list(initializer.dims)
+                          for initializer in onnx_model.graph.initializer}
     for node in onnx_model.graph.node:
         attributes = {attribute.name: attribute for attribute in node.attribute}
         if node.op_type == "Conv":
-            kernel_shape = list(attributes["kernel_shape"].ints)
-            if max(kernel_shape) > 3:
-                raise AssertionError(
-                    f"卷积核超过 3x3（NPU 无法加速）: {node.name} {kernel_shape}")
+            _check_conv(attributes, initializer_shapes, node)
         elif node.op_type == "Clip":
             if abs(attributes["min"].f) > 1e-9 or abs(attributes["max"].f - 6.0) > 1e-9:
                 raise AssertionError(f"Clip 必须为 ReLU6(min=0,max=6): {node.name}")
         elif node.op_type == "Gemm":
-            if attributes.get("transB") is None or attributes["transB"].i != 1:
-                raise AssertionError(f"Gemm 必须 transB=1: {node.name}")
-            alpha = attributes["alpha"].f if "alpha" in attributes else 1.0
-            beta = attributes["beta"].f if "beta" in attributes else 1.0
-            if abs(alpha - 1.0) > 1e-9 or abs(beta - 1.0) > 1e-9:
-                raise AssertionError(f"Gemm 的 alpha/beta 必须为 1.0: {node.name}")
+            _check_gemm(attributes, node)
         elif node.op_type == "Upsample":
             if attributes["mode"].s != b"nearest":
                 raise AssertionError(f"Upsample 必须为 nearest: {node.name}")
@@ -91,16 +110,10 @@ def fold_recognition_head_bn(model):
     head.bn = torch.nn.Identity()
 
 
-def simplify_onnx_graph(onnx_model):
-    """移除 OVM 不支持的 Constant 与 Identity 节点
-
-    Constant 节点转为 initializer；Identity 节点通过重命名输入消除。
-    """
+def _constant_to_initializer(graph):
+    """把 Constant 节点转为 initializer"""
     from onnx import numpy_helper
 
-    graph = onnx_model.graph
-
-    # Constant -> initializer
     kept = []
     for node in graph.node:
         if node.op_type == "Constant":
@@ -118,58 +131,59 @@ def simplify_onnx_graph(onnx_model):
     del graph.node[:]
     graph.node.extend(kept)
 
-    # Identity 消除
+
+def _remove_identity(graph):
+    """通过重命名输入消除 Identity 节点"""
     rename = {node.output[0]: node.input[0]
               for node in graph.node if node.op_type == "Identity"}
-    if rename:
-        def resolve(name):
-            seen = set()
-            while name in rename and name not in seen:
-                seen.add(name)
-                name = rename[name]
-            return name
+    if not rename:
+        return
 
-        for node in graph.node:
-            if node.op_type == "Identity":
-                continue
-            for index, value in enumerate(node.input):
-                node.input[index] = resolve(value)
-        for output in graph.output:
-            output.name = resolve(output.name)
-        remaining = [node for node in graph.node if node.op_type != "Identity"]
-        del graph.node[:]
-        graph.node.extend(remaining)
+    def resolve(name):
+        seen = set()
+        while name in rename and name not in seen:
+            seen.add(name)
+            name = rename[name]
+        return name
+
+    for node in graph.node:
+        if node.op_type == "Identity":
+            continue
+        for index, value in enumerate(node.input):
+            node.input[index] = resolve(value)
+    for output in graph.output:
+        output.name = resolve(output.name)
+    remaining = [node for node in graph.node if node.op_type != "Identity"]
+    del graph.node[:]
+    graph.node.extend(remaining)
+
+
+def simplify_onnx_graph(onnx_model):
+    """移除 OVM 不支持的 Constant 与 Identity 节点"""
+    _constant_to_initializer(onnx_model.graph)
+    _remove_identity(onnx_model.graph)
     return onnx_model
 
 
-def export_edge_onnx(cfg, weight_path, output_path, opset=9, dynamic_batch=False,
-                     batch_size=1, device="cpu"):
-    """导出 4 任务单 ONNX 并用 onnxruntime 校验数值一致性
-
-    默认面向边缘端：opset=9、固定 batch=1、TorchScript 原生导出器。
-
-    返回:
-        dict: onnx_path、max_abs_diff、num_params、file_size_mb、inputs、outputs、
-              opset、static_batch
-    """
-    import onnx
-    import onnxruntime as ort
-
-    # 构建模型时禁用预训练下载（权重随后从 checkpoint 加载）
+def prepare_model_for_export(cfg, weight_path):
+    """构建模型、加载权重并融合识别头 BN"""
     cfg.pretrained = False
     model = build_model(cfg)
     model.load_state_dict(load_state_dict_from_checkpoint(weight_path))
     model.eval()
     model.set_output_type("Tuple")
     fold_recognition_head_bn(model)
+    return model
 
+
+def export_to_file(model, cfg, output_path, opset, dynamic_batch, batch_size):
+    """调用 TorchScript 导出器并落盘"""
     dummy_input = torch.randn(batch_size, 3, cfg.img_size, cfg.img_size)
     dynamic_axes = None
     if dynamic_batch:
         dynamic_axes = {INPUT_NAME: {0: "batch"}}
         for name in OUTPUT_NAMES:
             dynamic_axes[name] = {0: "batch"}
-
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     with torch.no_grad():
         torch.onnx.export(
@@ -180,16 +194,10 @@ def export_edge_onnx(cfg, weight_path, output_path, opset=9, dynamic_batch=False
             # 使用 TorchScript 导出器，避免依赖 onnxscript
             dynamo=False)
 
-    onnx_model = onnx.load(output_path)
-    onnx_model = simplify_onnx_graph(onnx_model)
-    onnx.save(onnx_model, output_path)
-    onnx.checker.check_model(onnx_model)
-    # OVM 校验仅针对 opset9 导出；opset11+ 会使用 Resize 等通用算子
-    if opset <= 9:
-        validate_ovm_graph(onnx_model)
 
-    # 显式校验输入输出规格，防止导出配置漂移
-    input_dims = [d.dim_value for d in
+def check_export_shape(onnx_model, cfg, batch_size, dynamic_batch):
+    """显式校验输入输出规格，防止导出配置漂移"""
+    input_dims = [dim.dim_value for dim in
                   onnx_model.graph.input[0].type.tensor_type.shape.dim]
     expected_dims = [batch_size if not dynamic_batch else 0, 3,
                      cfg.img_size, cfg.img_size]
@@ -200,15 +208,21 @@ def export_edge_onnx(cfg, weight_path, output_path, opset=9, dynamic_batch=False
             raise AssertionError(f"ONNX 输入维度不符合预期: {input_dims}")
     expected_outputs = {"embedding": (batch_size, 512), "age": (batch_size, 1),
                         "gender": (batch_size, 2), "expression": (batch_size, 7)}
-    actual_output_names = [output.name for output in onnx_model.graph.output]
-    if actual_output_names != OUTPUT_NAMES:
-        raise AssertionError(f"ONNX 输出节点名不符合预期: {actual_output_names}")
+    actual_names = [output.name for output in onnx_model.graph.output]
+    if actual_names != OUTPUT_NAMES:
+        raise AssertionError(f"ONNX 输出节点名不符合预期: {actual_names}")
+    if dynamic_batch:
+        return
     for output in onnx_model.graph.output:
-        dims = tuple(d.dim_value for d in output.type.tensor_type.shape.dim)
-        if not dynamic_batch and dims != expected_outputs[output.name]:
+        dims = tuple(dim.dim_value for dim in output.type.tensor_type.shape.dim)
+        if dims != expected_outputs[output.name]:
             raise AssertionError(f"ONNX 输出 {output.name} 维度异常: {dims}")
 
-    # onnxruntime 推理并与 PyTorch 对比
+
+def compare_with_onnxruntime(model, cfg, output_path, batch_size, dynamic_batch):
+    """onnxruntime 推理并与 PyTorch 对比，返回最大绝对误差"""
+    import onnxruntime as ort
+
     session = ort.InferenceSession(output_path, providers=["CPUExecutionProvider"])
     max_abs_diff = 0.0
     check_batches = [1, 2] if dynamic_batch else [batch_size]
@@ -223,6 +237,30 @@ def export_edge_onnx(cfg, weight_path, output_path, opset=9, dynamic_batch=False
             max_abs_diff = max(max_abs_diff, diff)
     if max_abs_diff >= 1e-4:
         raise AssertionError(f"ONNX 与 PyTorch 输出偏差过大: {max_abs_diff}")
+    return max_abs_diff
+
+
+def export_edge_onnx(cfg, weight_path, output_path, opset=9, dynamic_batch=False,
+                     batch_size=1, device="cpu"):
+    """导出 4 任务单 ONNX 并用 onnxruntime 校验数值一致性
+
+    默认面向边缘端：opset=9、固定 batch=1、TorchScript 原生导出器。
+    """
+    import onnx
+
+    model = prepare_model_for_export(cfg, weight_path)
+    export_to_file(model, cfg, output_path, opset, dynamic_batch, batch_size)
+
+    onnx_model = onnx.load(output_path)
+    onnx_model = simplify_onnx_graph(onnx_model)
+    onnx.save(onnx_model, output_path)
+    onnx.checker.check_model(onnx_model)
+    # OVM 校验仅针对 opset9 导出；opset11+ 会使用 Resize 等通用算子
+    if opset <= 9:
+        validate_ovm_graph(onnx_model)
+    check_export_shape(onnx_model, cfg, batch_size, dynamic_batch)
+    max_abs_diff = compare_with_onnxruntime(model, cfg, output_path,
+                                            batch_size, dynamic_batch)
 
     num_params = sum(p.numel() for p in model.parameters())
     file_size_mb = os.path.getsize(output_path) / 1024 / 1024

@@ -14,25 +14,25 @@ from torchvision.models import MobileNet_V2_Weights
 
 
 class MobileNetV2Backbone(nn.Module):
-    """MobileNetV2 多尺度主干
+    """MobileNetV2 多尺度主干（固定 width_mult=1.0）
 
     参数:
         num_features: 保留参数（与 SwinFace 的 get_model 接口兼容，本主干不使用）
-        width_mult: 宽度倍率，1.0 时各尺度通道数为 (32, 96, 1280)
         pretrained: 是否加载 ImageNet 预训练权重（失败时回退随机初始化）
     """
 
-    def __init__(self, num_features: int = 512, width_mult: float = 1.0,
-                 pretrained: bool = True):
+    def __init__(self, num_features: int = 512, pretrained: bool = True):
         super().__init__()
         self.num_features = num_features
-        self.width_mult = width_mult
         self.features = self._build(pretrained).features
         # 首层 stride 改为 1，避免 112x112 输入被过度下采样到 4x4
         self.features[0][0].stride = (1, 1)
-        # 用假输入探测各尺度通道数，兼容任意 width_mult
+        # 用假输入探测各尺度通道数；必须处于 eval 模式，避免更新 BN 统计量
+        was_training = self.training
+        self.eval()
         with torch.no_grad():
             c3, c4, c5 = self._extract(torch.zeros(1, 3, 112, 112))
+        self.train(was_training)
         self._out_channels = (c3.shape[1], c4.shape[1], c5.shape[1])
 
     @staticmethod

@@ -11,7 +11,6 @@ def get_model(name, **kwargs):
         from .mobilenetv2 import MobileNetV2Backbone
         return MobileNetV2Backbone(
             num_features=kwargs.get("num_features", 512),
-            width_mult=kwargs.get("width_mult", 1.0),
             pretrained=kwargs.get("pretrained", True),
         )
 

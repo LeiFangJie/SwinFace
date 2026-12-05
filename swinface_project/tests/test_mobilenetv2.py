@@ -10,7 +10,7 @@ from backbones import get_model
 
 
 def main():
-    model = get_model("mobilenetv2", num_features=512, width_mult=1.0, pretrained=False)
+    model = get_model("mobilenetv2", num_features=512, pretrained=False)
     model.eval()
     c3, c4, c5 = model(torch.randn(2, 3, 112, 112))
     assert tuple(c3.shape) == (2, 32, 28, 28), c3.shape

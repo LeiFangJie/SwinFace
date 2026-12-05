@@ -60,7 +60,7 @@
 ## 4. 模型架构详细设计（方案 B）
 
 ### 4.1 共享 Backbone：`MobileNetV2Backbone`（新增于 `swinface_project/backbones/mobilenetv2.py`）
-- 基于 `torchvision.models.mobilenet_v2` 架构（`width_mult=1.0`），并在 `backbones/__init__.py` 注册 `name == "mobilenetv2"`。
+- 基于 `torchvision.models.mobilenet_v2` 架构，宽度固定为 `width_mult=1.0`（不暴露宽度倍率参数，避免配置与实际不符），并在 `backbones/__init__.py` 注册 `name == "mobilenetv2"`。
 - **针对 `112×112` 人脸输入的关键适配**：
   - 将首层 stem 卷积（`features[0][0]`）的步长从 `stride=2` 改为 `stride=1`（保留 `3×3, 3→32, padding=1`）。
   - 这样在 `112×112` 输入下，后续 4 次下采样后最终特征图空间尺寸为 **`7×7`**（与原版 SwinFace 和 MobileFaceNet 对齐），避免 `stride=2` 导致最终压缩到 `4×4` 丢失人脸细节。
