@@ -177,8 +177,10 @@
 | `swinface_project/edge_classifier.py` | 单卡 MarginSoftmaxHead（8.5 万类） |
 | `swinface_project/train_edge.py` | 单卡 4 任务训练入口（步数计划、数据/模型/训练/评估/保存分函数） |
 | `swinface_project/export_onnx.py` | 单 ONNX 导出、图简化、OVM 校验、数值校验 |
-| `swinface_project/inference_edge.py` | PyTorch / ONNX 双后端单图推理 |
-| `swinface_project/inference_visualize.py` | 整图人脸检测 + 对齐 + 4 任务可视化 + 1:N gallery 比对 |
+| `faceid_infer.py` | 单文件 FaceID 推理：检测 → 112 对齐 → ONNX 4 任务 → 1:N → 可视化/CSV/指标 |
+| `faceid_db/build_db.py` | 用 MobileNetV2 ONNX 建库（SQLite） |
+| `faceid_db/edge_onnx.py` | 共享 ONNX 推理封装（embedding/年龄/性别/表情） |
+| `faceid_db/faceid_edge.db` | 5 人 × 24 张 NIR 建库向量（120 条） |
 | `swinface_project/configs/config_mobilenetv2.py` | 边缘端训练配置（逐行注释、真实本地路径、纯步数表达） |
 | `swinface_project/tests/*.py` | 17 个纯 Python 测试脚本 |
 
@@ -198,7 +200,7 @@
 
 ---
 
-## 七、常用命令（工作目录 `swinface_project`）
+## 七、常用命令（`swinface_project` 内；FaceID 相关命令在仓库根目录运行）
 
 ```powershell
 $py = "C:\Users\admin\miniforge3\envs\insightface\python.exe"
@@ -221,15 +223,18 @@ $py = "C:\Users\admin\miniforge3\envs\insightface\python.exe"
     --weight output\mobilenetv2_edge\best_model.pt `
     --output output\mobilenetv2_edge\face_multitask.onnx
 
-# 单图推理
-& $py inference_edge.py --weight output\mobilenetv2_edge\face_multitask.onnx --img test.jpg --backend onnx
-
-# 整图 4 任务可视化（可选 --gallery 做 1:N）
-& $py inference_visualize.py --weight output\mobilenetv2_edge\best_model.pt `
-    --img car.jpg --gallery gallery_dir
-
 # 全部测试
 foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
+```
+
+**FaceID 相关命令（仓库根目录）**
+```powershell
+# 建库（默认输出 faceid_db/faceid_edge.db）
+& $py faceid_db/build_db.py --data-dir "D:\Annotation\object_detecttion\recognition_test_data" --reset
+
+# 推理 + 1:N + 可视化 + 指标（默认输出 outputs/）
+& $py faceid_infer.py --images "D:\Annotation\object_detecttion\face_eyes_26_9_9\images" `
+    --n 100 --out outputs\faceid_edge --sheet
 ```
 
 ---
@@ -248,7 +253,8 @@ foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
 | 验证耗时 | 训练期约 93 秒 / 59 秒；最终 test 约 101 秒（验证前清空梯度 + `empty_cache`） |
 | 断点续训 | 4 步 → 恢复自 step 3 → 训练至 step 6，通过 |
 | `--eval-only` | 四个任务全部使用 test 划分做最终评估 |
-| ONNX 导出 | opset 9、batch 1、15.92MB，与 PyTorch 误差约 8.9e-16 |
+| FaceID NIR 实测 | 100 张同分布 NIR：MobileNetV2 top-1 0.711 / EER 0.386；buffalo_s top-1 1.000 / EER 0.145 |
+| ONNX 导出 | opset 9、batch 1、15.99MB，与 PyTorch 最大误差 5.72e-06 |
 | ONNX 算子核对 | 仅 Add/Clip/Concat/Conv/Flatten/Gemm/GlobalAveragePool/Upsample |
 | 双后端推理 | PyTorch 与 ONNX 输出一致 |
 | 零注意力审计 | 无 Attention / LayerNorm / Transformer / CBAM 等 |
@@ -278,7 +284,8 @@ foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
 18. **RandAugment 强度**：torchvision 默认 31 分箱，已将 `num_magnitude_bins` 显式设为 11，`magnitude=9` 对应 0~10 语义下的 90% 强度，与配置注释一致。
 19. **日志口径**：训练日志输出窗口平均损失、当前/目标遍数、backbone/head 学习率、步速与 ETA；验证日志单行输出关键指标并标注 `val`；`--eval-only` 标注"最终测试集"。
 20. **缓存版本**：MS1M 索引版本升到 2、UTK 划分版本升到 2；旧的 `ms1m_cache.pkl` / `utk_cache.pkl` 会自动重建（首次启动会重新扫描 MS1M，耗时较长）。
-21. **可视化推理**：`inference_visualize.py` 使用 insightface `buffalo_s` 检测并 5 点对齐，默认保存 `outputs/<图片名>_viz.jpg`；`--gallery` 目录按 `身份名/*.jpg` 组织做 1:N；`--fallback-whole` 用于已裁剪人脸图或检测失败时整图兜底。NIR 图像的检测效果需要实测，必要时改用上游提供的框。
+21. **FaceID 推理与建库**：`faceid_infer.py` 使用 insightface `buffalo_s` 检测+5 点对齐，再用 `faceid_db/edge_onnx.py` 跑 MobileNetV2 ONNX；支持 1:N、可视化、CSV、metrics.json、contact sheet。默认阈值 0.80 需按实际数据标定；`--fallback-whole` 用于已裁剪人脸。
+22. **NIR 域偏移**：当前模型只在 RGB 数据上训练。100 张车内 NIR 实测 top-1 0.711 / EER 0.386，明显弱于 buffalo_s 的 top-1 1.000 / EER 0.145；接入车载 NIR 前需要 NIR 微调/域适应，并重新标定阈值与重建人脸库。
 
 ---
 

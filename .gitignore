@@ -5,3 +5,5 @@ __pycache__/
 .superpowers/
 swinface_project/output/
 swinface_project/outputs/
+
+outputs/

@@ -1,0 +1,451 @@
+"""FaceID 推理：整图检测 → 112 对齐 → MobileNetV2 ONNX 4 任务 → 1:N → 可视化
+
+输入整张图（或单张已裁剪人脸），输出：
+    outputs/annotated/*.jpg   每个输入图的人脸框 + 识别/属性标注
+    outputs/results.csv       逐图结果与相似度
+    outputs/metrics.json       top-1、FNIR/FDIR、EER、相似度分布
+    outputs/contact_sheet.jpg 可选总览图（--sheet）
+
+用法：
+    python faceid_infer.py --images "D:\\某文件夹"
+    python faceid_infer.py --images car.jpg --out outputs
+    python faceid_infer.py --images test.jpg --fallback-whole
+"""
+
+import argparse
+import csv
+import json
+import random
+import sqlite3
+from pathlib import Path
+
+import cv2
+import numpy as np
+from insightface.app import FaceAnalysis
+
+from faceid_db.edge_onnx import EXPRESSION_NAMES, EdgeOnnxRecognizer
+
+EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+GREEN = (0, 200, 0)
+ORANGE = (255, 150, 0)
+GRAY = (190, 190, 190)
+YELLOW = (0, 255, 255)
+REPO_ROOT = Path(__file__).resolve().parent
+DEFAULT_DB = REPO_ROOT / "faceid_db" / "faceid_edge.db"
+DEFAULT_ONNX = (REPO_ROOT / "swinface_project" / "output" /
+                "mobilenetv2_edge" / "face_multitask.onnx")
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="MobileNetV2 FaceID 单文件推理")
+    parser.add_argument("--images", required=True, help="图片或文件夹")
+    parser.add_argument("--db", default=str(DEFAULT_DB))
+    parser.add_argument("--onnx", default=str(DEFAULT_ONNX))
+    parser.add_argument("--n", type=int, default=0, help="随机抽 N 张，0=全部")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--threshold", type=float, default=0.80,
+                        help="余弦相似度阈值；需按实际数据标定，默认取 EER 附近")
+    parser.add_argument("--out", default="outputs")
+    parser.add_argument("--sheet", action="store_true", help="额外拼一张总览图")
+    parser.add_argument("--cols", type=int, default=10)
+    parser.add_argument("--prefix-map",
+                        default="02:person_1,03:person_2,04:person_3,05:person_4,06:person_5",
+                        help="文件名前缀到身份名的映射；空字符串表示不做真值统计")
+    parser.add_argument("--fallback-whole", action="store_true",
+                        help="未检测到人脸时把整张图当作一张脸")
+    parser.add_argument("--det-model", default="buffalo_s")
+    parser.add_argument("--det-size", type=int, default=640)
+    parser.add_argument("--min-score", type=float, default=0.5)
+    return parser.parse_args()
+
+
+def read_image(path: Path):
+    """支持 Unicode 路径的读图"""
+    return cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_COLOR)
+
+
+def iter_images(target: Path):
+    if target.is_file():
+        return [target]
+    return sorted(p for p in target.rglob("*") if p.suffix.lower() in EXTS)
+
+
+def put(image, text, org, scale, color, thickness=2):
+    """黑描边文字，color 为 BGR"""
+    cv2.putText(image, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale,
+                (0, 0, 0), thickness + 4, cv2.LINE_AA)
+    cv2.putText(image, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale,
+                color, thickness, cv2.LINE_AA)
+
+
+def draw_face(image, box, lines, color):
+    """画人脸框和自适应文字块（小图自动缩小/换行）"""
+    x1, y1, x2, y2 = [int(round(value)) for value in box]
+    cv2.rectangle(image, (x1, y1), (x2, y2), color, 3)
+
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    thickness = 2
+    max_width = max(60, image.shape[1] - 8)
+
+    # 兼容纯字符串行和 (文本, 颜色) 行
+    normalized = []
+    for item in lines:
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            normalized.append((str(item[0]), item[1]))
+        else:
+            normalized.append((str(item), color))
+
+    def width_of(text, scale):
+        return cv2.getTextSize(text, font, scale, thickness)[0][0]
+
+    scale = 1.1
+    while (scale > 0.35
+           and max(width_of(text, scale) for text, _ in normalized) > max_width):
+        scale -= 0.05
+
+    wrapped = []
+    for text, line_color in normalized:
+        if width_of(text, scale) <= max_width:
+            wrapped.append((text, line_color))
+            continue
+        current = ""
+        for word in text.split(" "):
+            candidate = f"{current} {word}".strip()
+            if not current or width_of(candidate, scale) <= max_width:
+                current = candidate
+            else:
+                wrapped.append((current, line_color))
+                current = word
+        if current:
+            wrapped.append((current, line_color))
+
+    line_height = max(16, int(34 * scale / 1.1))
+    block_w = max(width_of(text, scale) for text, _ in wrapped) + 10
+    block_h = line_height * len(wrapped) + 8
+    text_x = max(0, min(x1, image.shape[1] - block_w))
+    if y1 - block_h - 6 >= 0:
+        text_y = y1 - 6
+    else:
+        text_y = min(image.shape[0], y2 + block_h + 6)
+    text_y = max(block_h, text_y)
+
+    cv2.rectangle(image, (text_x, text_y - block_h), (text_x + block_w, text_y),
+                  (0, 0, 0), -1)
+    for index, (text, line_color) in enumerate(wrapped):
+        baseline = text_y - block_h + line_height * (index + 1) - 4
+        put(image, text, (text_x + 5, baseline), scale, line_color, thickness)
+
+
+def load_db(db_path: Path):
+    """读取身份向量，校验模型一致性"""
+    conn = sqlite3.connect(str(db_path))
+    meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+    rows = conn.execute("SELECT name, embedding FROM faces").fetchall()
+    conn.close()
+    if not rows:
+        raise SystemExit(f"库里没有向量: {db_path}")
+    model_name = meta.get("model", "")
+    if "edge_mobilenetv2" not in model_name:
+        raise SystemExit(f"数据库 model={model_name}，不是 MobileNetV2 建的；"
+                         f"请先运行 faceid_db/build_db.py")
+    names = [row[0] for row in rows]
+    vectors = np.stack([np.frombuffer(row[1], np.float32) for row in rows])
+    vectors = vectors / np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
+    return names, vectors, meta
+
+
+def parse_prefix_map(text):
+    mapping = {}
+    if text:
+        for item in text.split(","):
+            if ":" in item:
+                key, value = item.split(":", 1)
+                mapping[key.strip()] = value.strip()
+    return mapping
+
+
+def face_lines(identity, score, known, age, sex, sex_prob, expression_top3):
+    color = GREEN if known else ORANGE
+    lines = [
+        (f"rec: {identity} {score:.3f}", color),
+        (f"age: {age:.1f}  sex: {sex} ({sex_prob:.2f})", GRAY),
+        ("expr: " + " | ".join(f"{name} {prob:.2f}"
+                               for name, prob in expression_top3), GRAY),
+    ]
+    return lines
+
+
+def metrics_block(records, threshold, backend, db_path, image_path, db_vectors):
+    labeled = [r for r in records if r["truth"] != "-"]
+    detected_labeled = [r for r in labeled if r["status"] != "no_face"]
+    genuine = np.array([r["genuine"] for r in detected_labeled
+                        if r["genuine"] is not None], np.float32)
+    impostor = np.array([r["impostor"] for r in detected_labeled
+                         if r["impostor"] is not None], np.float32)
+
+    def stats(values):
+        if len(values) == 0:
+            return {"count": 0}
+        return {"count": int(len(values)),
+                "mean": float(np.mean(values)), "std": float(np.std(values)),
+                "p5": float(np.percentile(values, 5)),
+                "p50": float(np.percentile(values, 50)),
+                "p95": float(np.percentile(values, 95)),
+                "min": float(np.min(values)), "max": float(np.max(values))}
+
+    top1 = (float(np.mean([r["best_name"] == r["truth"] for r in detected_labeled]))
+            if detected_labeled else None)
+    if labeled:
+        accept = float(np.mean([r["status"] == "known" and r["best_name"] == r["truth"]
+                                for r in labeled]))
+        fnir_system = 1.0 - accept
+    else:
+        accept = None
+        fnir_system = None
+    fnir_threshold = float(np.mean(genuine < threshold)) if len(genuine) else None
+    fdir_proxy = float(np.mean(impostor >= threshold)) if len(impostor) else None
+
+    eer, eer_threshold = None, None
+    if len(genuine) and len(impostor):
+        thresholds = np.linspace(0.0, 1.0, 1001)
+        fnirs = np.array([np.mean(genuine < t) for t in thresholds])
+        fdirs = np.array([np.mean(impostor >= t) for t in thresholds])
+        index = int(np.argmin(np.abs(fnirs - fdirs)))
+        eer = float((fnirs[index] + fdirs[index]) / 2.0)
+        eer_threshold = float(thresholds[index])
+
+    return {
+        "backend": backend,
+        "db": str(db_path),
+        "images": str(image_path),
+        "db_vectors": db_vectors,
+        "n_targets": len(records),
+        "labeled": len(labeled),
+        "counts": {
+            "known": sum(r["status"] == "known" for r in records),
+            "unknown": sum(r["status"] == "unknown" for r in records),
+            "no_face": sum(r["status"] == "no_face" for r in records),
+        },
+        "threshold": threshold,
+        "top1_closed": top1,
+        "accept_accuracy": accept,
+        "fnir_system": fnir_system,
+        "fnir_threshold": fnir_threshold,
+        "fdir_proxy": fdir_proxy,
+        "eer": eer,
+        "eer_threshold": eer_threshold,
+        "genuine_scores": stats(genuine),
+        "impostor_scores": stats(impostor),
+        "notes": {
+            "top1_closed": "argmax 命中真值的比例（仅检测到人脸的已标注样本）",
+            "accept_accuracy": "status=known 且 identity=真值的比例（no_face/unknown 视为失败）",
+            "fnir_system": "1 - accept_accuracy，本人未被正确放行的比例",
+            "fnir_threshold": "检测到人脸后，同一人最高分低于阈值的比例",
+            "fdir_proxy": "检测到人脸后，非目标模板最高分 >= 阈值的比例（无 impostor 样本时的代理指标）",
+        },
+    }
+
+
+def main():
+    args = parse_args()
+    db_path = Path(args.db)
+    onnx_path = Path(args.onnx)
+    if not db_path.exists():
+        raise SystemExit(f"数据库不存在: {db_path}")
+    if not onnx_path.exists():
+        raise SystemExit(f"ONNX 模型不存在: {onnx_path}")
+
+    names, vectors, _meta = load_db(db_path)
+    prefix_map = parse_prefix_map(args.prefix_map)
+    targets = iter_images(Path(args.images))
+    if args.n and args.n < len(targets):
+        targets = random.Random(args.seed).sample(targets, args.n)
+
+    app = FaceAnalysis(name=args.det_model, allowed_modules=["detection"],
+                       providers=["CPUExecutionProvider"])
+    app.prepare(ctx_id=-1, det_size=(args.det_size, args.det_size))
+    edge = EdgeOnnxRecognizer(onnx_path)
+
+    out_dir = Path(args.out)
+    annotated_dir = out_dir / "annotated"
+    annotated_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"库内 {len(names)} 条向量   阈值 {args.threshold:.2f}   处理 {len(targets)} 张\n")
+    records = []
+
+    for path in targets:
+        image = read_image(path)
+        if image is None:
+            print(f"{path.name}  读取失败")
+            continue
+
+        truth = prefix_map.get(path.name.split("-")[0]) if prefix_map else None
+        faces = sorted(app.get(image), key=lambda f: -float(
+            (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1])))
+        faces = [f for f in faces if float(f.det_score) >= args.min_score]
+
+        if not faces and args.fallback_whole:
+            print(f"{path.name}  未检测到人脸，按 --fallback-whole 使用整图")
+            height, width = image.shape[:2]
+            primary_box = np.array([0, 0, width, height], np.float32)
+            primary_crop = cv2.resize(image, (112, 112))
+            face_items = [(primary_box, primary_crop, 0.0, None)]
+        else:
+            face_items = []
+            for face in faces:
+                from insightface.utils import face_align
+                crop = face_align.norm_crop(image, landmark=face.kps, image_size=112)
+                face_items.append((face.bbox, crop, float(face.det_score), face.kps))
+
+        record = {"file": path.name, "img": image, "face": None, "det": 0.0,
+                  "identity": "unknown", "best_name": "-", "score": 0.0,
+                  "status": "no_face", "sex": "-", "age": "-",
+                  "expression": "-", "expr_conf": None, "truth": truth or "-",
+                  "genuine": None, "impostor": None, "face_count": len(face_items)}
+
+        if not face_items:
+            print(f"{path.name:<36} truth={truth or '-':<8} 没检测到人脸")
+            put(image, "det: no face", (44, 100), 2.0, ORANGE, 3)
+        else:
+            primary = None
+            for index, (box, crop, det_score, keypoints) in enumerate(face_items):
+                result = edge.analyze_from_crop(crop)
+                embedding = result["embedding"]
+                sims = vectors @ embedding
+                best = names[int(sims.argmax())]
+                score = float(sims.max())
+                known = score >= args.threshold
+
+                if primary is None:
+                    same = np.array([name == truth for name in names]) if truth else None
+                    genuine = float(sims[same].max()) if same is not None and same.any() else None
+                    impostor = (float(sims[~same].max())
+                                if same is not None and (~same).any() else None)
+                    primary = {"box": box, "det": det_score, "best": best,
+                               "score": score, "known": known, "result": result,
+                               "genuine": genuine, "impostor": impostor,
+                               "keypoints": keypoints}
+
+                lines = face_lines(best if known else "unknown", score, known,
+                                   result["age"], result["gender"],
+                                   result["gender_prob"], result["expression_top3"])
+                det_text = ("det: fallback" if det_score <= 0.0
+                            else f"det: face {det_score:.3f}")
+                lines.insert(0, (det_text, GRAY if index else
+                                 (GREEN if known else ORANGE)))
+                color = GREEN if known else ORANGE
+                if keypoints is not None:
+                    for x, y in keypoints:
+                        cv2.circle(image, (int(x), int(y)), 7, YELLOW, -1, cv2.LINE_AA)
+                        cv2.circle(image, (int(x), int(y)), 7, (0, 0, 0), 1, cv2.LINE_AA)
+                draw_face(image, box, lines, color)
+
+            if primary is not None:
+                record.update(
+                    face=primary["box"], det=primary["det"],
+                    identity=primary["best"] if primary["known"] else "unknown",
+                    best_name=primary["best"], score=primary["score"],
+                    status="known" if primary["known"] else "unknown",
+                    sex=primary["result"]["gender"],
+                    age=f"{primary['result']['age']:.1f}",
+                    expression=primary["result"]["expression"],
+                    expr_conf=primary["result"]["expression_prob"],
+                    genuine=primary["genuine"], impostor=primary["impostor"])
+                print(f"{path.name:<36} truth={truth or '-':<8} face{len(face_items)}  "
+                      f"det={record['det']:.3f}  {record['best_name']}  "
+                      f"{record['score']:.3f}  {record['sex']} {record['age']}  "
+                      f"{record['expression']}  {'识别' if primary['known'] else '低于阈值'}")
+
+        record["img"] = image
+        records.append(record)
+        cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tofile(
+            str(annotated_dir / path.name))
+
+    with open(out_dir / "results.csv", "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        writer.writerow(["file", "status", "identity", "best_name", "confidence",
+                         "det_score", "sex", "age", "expression", "expr_conf",
+                         "truth", "genuine_score", "impostor_score", "face_count"])
+        for r in records:
+            writer.writerow([r["file"], r["status"], r["identity"], r["best_name"],
+                             f"{r['score']:.4f}", f"{r['det']:.4f}", r["sex"], r["age"],
+                             r["expression"],
+                             "-" if r["expr_conf"] is None else f"{r['expr_conf']:.4f}",
+                             r["truth"],
+                             "-" if r["genuine"] is None else f"{r['genuine']:.4f}",
+                             "-" if r["impostor"] is None else f"{r['impostor']:.4f}",
+                             r["face_count"]])
+
+    metrics = metrics_block(records, args.threshold, "edge_mobilenetv2_onnx",
+                            db_path, Path(args.images), len(names))
+    with open(out_dir / "metrics.json", "w", encoding="utf-8") as f:
+        json.dump(metrics, f, ensure_ascii=False, indent=2)
+
+    if args.sheet and records:
+        cols, cell_w, label_h = args.cols, 470, 170
+        thumb_h = int(cell_w / 1.6)
+        cell_h = label_h + thumb_h
+        rows = (len(records) + cols - 1) // cols
+        sheet = np.full((120 + rows * cell_h + 40, cols * cell_w, 3), 32, np.uint8)
+        for i, r in enumerate(records):
+            thumb = cv2.resize(r["img"], (cell_w, thumb_h))
+            x0, y0 = (i % cols) * cell_w, 120 + (i // cols) * cell_h + label_h
+            sheet[y0:y0 + thumb_h, x0:x0 + cell_w] = thumb
+            color = GREEN if r["status"] == "known" else ORANGE
+            cv2.rectangle(sheet, (x0, y0 - label_h), (x0 + cell_w - 5, y0 + thumb_h),
+                          color, 6)
+        put(sheet, f"edge_mobilenetv2  ·  {len(records)} images  ·  "
+                   f"identified {metrics['counts']['known']}  ·  "
+                   f"unknown {metrics['counts']['unknown']}  ·  "
+                   f"no face {metrics['counts']['no_face']}  ·  "
+                   f"threshold {args.threshold:.2f}",
+            (30, 66), 1.35, (255, 255, 255))
+        for i, r in enumerate(records):
+            x0, y0 = (i % cols) * cell_w + 10, 120 + (i // cols) * cell_h
+            if r["status"] == "no_face":
+                cv2.putText(sheet, "det: no face", (x0, y0 + 34),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.72, ORANGE, 2, cv2.LINE_AA)
+                continue
+            color = GREEN if r["status"] == "known" else ORANGE
+            cv2.putText(sheet, f"det: face {r['det']:.3f}", (x0, y0 + 34),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.66, GRAY, 2, cv2.LINE_AA)
+            cv2.putText(sheet, f"rec: {r['identity']} {r['score']:.3f}", (x0, y0 + 70),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.72, color, 2, cv2.LINE_AA)
+            cv2.putText(sheet, f"age: {r['age']}  sex: {r['sex']}", (x0, y0 + 112),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.66, GRAY, 2, cv2.LINE_AA)
+            cv2.putText(sheet, f"expr: {r['expression']} "
+                               f"{0.0 if r['expr_conf'] is None else r['expr_conf']:.2f}",
+                        (x0, y0 + 148), cv2.FONT_HERSHEY_SIMPLEX, 0.66, GRAY,
+                        2, cv2.LINE_AA)
+        cv2.imencode(".jpg", sheet, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tofile(
+            str(out_dir / "contact_sheet.jpg"))
+
+    counts = metrics["counts"]
+    print(f"\n识别 {counts['known']}   低于阈值 {counts['unknown']}   "
+          f"没检测到 {counts['no_face']}   共 {len(records)}")
+    if records:
+        eer_text = "-" if metrics["eer"] is None else (
+            f"{metrics['eer']:.4f} @ {metrics['eer_threshold']:.3f}")
+        fnir_text = "-" if metrics["fnir_threshold"] is None else (
+            f"{metrics['fnir_threshold']:.4f}")
+        fdir_text = "-" if metrics["fdir_proxy"] is None else (
+            f"{metrics['fdir_proxy']:.4f}")
+        top1_text = ("-" if metrics["top1_closed"] is None
+                     else f"{metrics['top1_closed']:.4f}")
+        accept_text = ("-" if metrics["accept_accuracy"] is None
+                       else f"{metrics['accept_accuracy']:.4f}")
+        fnir_system_text = ("-" if metrics["fnir_system"] is None
+                            else f"{metrics['fnir_system']:.4f}")
+        print(f"top-1 {top1_text}   accept {accept_text}   "
+              f"FNIR(system) {fnir_system_text}   "
+              f"FNIR@{args.threshold:.2f} {fnir_text}   FDIR(proxy) {fdir_text}   "
+              f"EER {eer_text}")
+    print(f"标注图 -> {annotated_dir.resolve()}")
+    if args.sheet:
+        print(f"总览   -> {(out_dir / 'contact_sheet.jpg').resolve()}")
+    print(f"CSV    -> {(out_dir / 'results.csv').resolve()}")
+    print(f"指标   -> {(out_dir / 'metrics.json').resolve()}")
+
+
+if __name__ == "__main__":
+    main()
