@@ -178,8 +178,9 @@
 | `swinface_project/train_edge.py` | 单卡 4 任务训练入口（步数计划、数据/模型/训练/评估/保存分函数） |
 | `swinface_project/export_onnx.py` | 单 ONNX 导出、图简化、OVM 校验、数值校验 |
 | `swinface_project/inference_edge.py` | PyTorch / ONNX 双后端单图推理 |
+| `swinface_project/inference_visualize.py` | 整图人脸检测 + 对齐 + 4 任务可视化 + 1:N gallery 比对 |
 | `swinface_project/configs/config_mobilenetv2.py` | 边缘端训练配置（逐行注释、真实本地路径、纯步数表达） |
-| `swinface_project/tests/*.py` | 16 个纯 Python 测试脚本 |
+| `swinface_project/tests/*.py` | 17 个纯 Python 测试脚本 |
 
 **修改**
 | 文件 | 说明 |
@@ -223,6 +224,10 @@ $py = "C:\Users\admin\miniforge3\envs\insightface\python.exe"
 # 单图推理
 & $py inference_edge.py --weight output\mobilenetv2_edge\face_multitask.onnx --img test.jpg --backend onnx
 
+# 整图 4 任务可视化（可选 --gallery 做 1:N）
+& $py inference_visualize.py --weight output\mobilenetv2_edge\best_model.pt `
+    --img car.jpg --gallery gallery_dir
+
 # 全部测试
 foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
 ```
@@ -233,7 +238,7 @@ foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
 
 | 项目 | 结果 |
 |---|---|
-| 单元/冒烟测试 | **16/16 通过** |
+| 单元/冒烟测试 | **17/17 通过** |
 | 数据管线 | 识别 826,449、年龄/性别 30,018、表情 44,834；三路 batch 形状正确 |
 | 三方划分 | MS1M 83,742/1,000/1,000；UTK 19,302/2,400/2,400；Adience 10,716/3,291/3,445；RAF 11,046/1,225/test |
 | 训练计划 | 17,216 步；识别 2.0 遍、年龄/性别 11.5 遍、表情 9.2 遍；warmup 861 步 |
@@ -273,6 +278,7 @@ foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
 18. **RandAugment 强度**：torchvision 默认 31 分箱，已将 `num_magnitude_bins` 显式设为 11，`magnitude=9` 对应 0~10 语义下的 90% 强度，与配置注释一致。
 19. **日志口径**：训练日志输出窗口平均损失、当前/目标遍数、backbone/head 学习率、步速与 ETA；验证日志单行输出关键指标并标注 `val`；`--eval-only` 标注"最终测试集"。
 20. **缓存版本**：MS1M 索引版本升到 2、UTK 划分版本升到 2；旧的 `ms1m_cache.pkl` / `utk_cache.pkl` 会自动重建（首次启动会重新扫描 MS1M，耗时较长）。
+21. **可视化推理**：`inference_visualize.py` 使用 insightface `buffalo_s` 检测并 5 点对齐，默认保存 `outputs/<图片名>_viz.jpg`；`--gallery` 目录按 `身份名/*.jpg` 组织做 1:N；`--fallback-whole` 用于已裁剪人脸图或检测失败时整图兜底。NIR 图像的检测效果需要实测，必要时改用上游提供的框。
 
 ---
 
