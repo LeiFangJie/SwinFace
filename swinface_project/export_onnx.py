@@ -3,7 +3,7 @@
 用法:
     python export_onnx.py --config configs/config_mobilenetv2 \
         --weight output/mobilenetv2_edge/best_model.pt \
-        --output output/mobilenetv2_edge/face_multitask.onnx
+        --output output/mobilenetv2_edge/face_id.onnx
 """
 
 import argparse
