@@ -33,7 +33,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
 DEFAULT_DB = SCRIPT_DIR / "faceid_edge.db"
 DEFAULT_ONNX = (REPO_ROOT / "swinface_project" / "output" /
-                "mobilenetv2_edge" / "face_multitask.onnx")
+                "mobilenetv2_edge" / "faceid.onnx")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS faces (

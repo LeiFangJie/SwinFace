@@ -26,7 +26,10 @@ def main():
     assert cfg.utk_test_ratio == 0.1
     assert cfg.adience_val_fold == 3 and cfg.adience_test_fold == 4
     assert cfg.recognition_bz + cfg.age_gender_bz + cfg.expression_bz == 140
-    assert cfg.total_step == 17216 and cfg.warmup_step == 861
+    assert cfg.total_step == 25000 and cfg.warmup_step == 1250
+    assert cfg.expression_raf_ratio == 0.5
+    assert cfg.expression_loss_weight == 2.0
+    assert cfg.score_weights == (0.40, 0.20, 0.20, 0.20)
     # 训练时长统一用步数表达，不应再出现 epoch 配置
     assert not hasattr(cfg, "epochs_rec")
     assert not hasattr(cfg, "warmup_epochs")

@@ -421,30 +421,87 @@ def evaluate_utk_face(model, data_loader, device="cuda"):
 
 
 @torch.no_grad()
-def evaluate_raf(model, data_loader, device="cuda"):
-    """RAF-DB 验证：返回表情 loss、top-1 与 top-5 准确率"""
+def evaluate_raf(model, data_loader, device="cuda", dataset_sizes=None):
+    """表情验证：返回 loss、top-1/top-5 准确率
+
+    参数:
+        data_loader: shuffle=False 的验证 DataLoader
+        dataset_sizes: 可选，按顺序给出各子数据集样本数（如 [RAF, AffectNet]）。
+            提供时按子数据集等权计算 `expression_acc1`/`expression_acc5`，
+            避免大子数据集（AffectNet）或高占比子数据集影响 headline 指标。
+            不提供时保持原来的样本加权口径。
+    """
     was_training = model.training
     model.eval()
     loss_sum = 0.0
     acc1_sum = 0.0
     acc5_sum = 0.0
     total = 0
+
+    sizes = list(dataset_sizes) if dataset_sizes else None
+    boundaries = []
+    per_correct1 = per_correct5 = per_total = None
+    if sizes:
+        cursor = 0
+        for size in sizes:
+            boundaries.append((cursor, cursor + size))
+            cursor += size
+        per_correct1 = [0.0] * len(sizes)
+        per_correct5 = [0.0] * len(sizes)
+        per_total = [0] * len(sizes)
+
+    offset = 0
     for images, targets in data_loader:
         images = images.to(device)
         targets = targets.to(device)
         outputs = _output_to_dict(model(images))
         logits = outputs["Expression"]
         loss = torch.nn.functional.cross_entropy(logits, targets)
-        acc1, acc5 = compute_topk_accuracy(logits, targets, topk=(1, 5))
         batch = images.size(0)
+
+        correct1 = (logits.argmax(dim=1) == targets)
+        correct5 = (logits.topk(5, dim=1).indices ==
+                    targets.unsqueeze(1)).any(dim=1)
+
         loss_sum += loss.item() * batch
-        # compute_topk_accuracy 返回百分比，这里归一化为 [0, 1] 便于综合评分
-        acc1_sum += acc1.item() / 100.0 * batch
-        acc5_sum += acc5.item() / 100.0 * batch
+        acc1_sum += correct1.sum().item()
+        acc5_sum += correct5.sum().item()
+
+        if sizes:
+            batch_start, batch_end = offset, offset + batch
+            for index, (ds_start, ds_end) in enumerate(boundaries):
+                low = max(batch_start, ds_start)
+                high = min(batch_end, ds_end)
+                if low >= high:
+                    continue
+                local_low, local_high = low - batch_start, high - batch_start
+                per_correct1[index] += correct1[local_low:local_high].sum().item()
+                per_correct5[index] += correct5[local_low:local_high].sum().item()
+                per_total[index] += high - low
         total += batch
+        offset += batch
+
     if was_training:
         model.train()
     total = max(total, 1)
-    return {"expression_loss": loss_sum / total,
-            "expression_acc1": acc1_sum / total,
-            "expression_acc5": acc5_sum / total}
+    result = {
+        "expression_loss": loss_sum / total,
+        "expression_acc1": acc1_sum / total,
+        "expression_acc5": acc5_sum / total,
+    }
+    if sizes:
+        acc1_per = [per_correct1[i] / max(per_total[i], 1)
+                    for i in range(len(sizes))]
+        acc5_per = [per_correct5[i] / max(per_total[i], 1)
+                    for i in range(len(sizes))]
+        result.update({
+            "expression_acc1_per_dataset": acc1_per,
+            "expression_acc5_per_dataset": acc5_per,
+            "expression_dataset_sizes": sizes,
+            "expression_acc1_weighted": acc1_sum / total,
+            "expression_acc5_weighted": acc5_sum / total,
+            # 子数据集等权：与 RAF/AffectNet 50:50 训练口径一致
+            "expression_acc1": sum(acc1_per) / len(acc1_per),
+            "expression_acc5": sum(acc5_per) / len(acc5_per),
+        })
+    return result

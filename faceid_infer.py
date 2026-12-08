@@ -15,6 +15,7 @@
 import argparse
 import csv
 import json
+import math
 import random
 import sqlite3
 from pathlib import Path
@@ -30,10 +31,40 @@ GREEN = (0, 200, 0)
 ORANGE = (255, 150, 0)
 GRAY = (190, 190, 190)
 YELLOW = (0, 255, 255)
+LABEL_GAP = 8          # 标签块与分列边界之间的留白（像素）
+LABEL_MAX_SCALE = 1.1  # 标签文字最大字号
+LABEL_MIN_SCALE = 0.35  # 标签文字最小字号，再小就不可读
 REPO_ROOT = Path(__file__).resolve().parent
 DEFAULT_DB = REPO_ROOT / "faceid_db" / "faceid_edge.db"
 DEFAULT_ONNX = (REPO_ROOT / "swinface_project" / "output" /
-                "mobilenetv2_edge" / "face_multitask.onnx")
+                "mobilenetv2_edge" / "faceid.onnx")
+
+# 年龄回归值 → 展示区间：儿童单独细分，成人按十年分段。
+# 段边界用半开区间 [low, high)，与整数年龄的直觉一致（2.9 岁仍属于 0-2）。
+# 模型验证集 age MAE 约 5.8 岁，成人段宽小于 10 岁没有实际区分意义。
+AGE_BINS = (
+    (0.0, 3.0, "0-2"),
+    (3.0, 10.0, "3-9"),
+    (10.0, 20.0, "10-19"),
+    (20.0, 30.0, "20-29"),
+    (30.0, 40.0, "30-39"),
+    (40.0, 50.0, "40-49"),
+    (50.0, 60.0, "50-59"),
+    (60.0, float("inf"), "60+"),
+)
+
+
+def format_age_range(age):
+    """把回归年龄包装成展示区间；异常值夹到首尾段，NaN 返回 '-'"""
+    value = float(age)
+    if not math.isfinite(value):
+        return "-"
+    if value < AGE_BINS[0][0]:
+        return AGE_BINS[0][2]
+    for low, high, label in AGE_BINS:
+        if low <= value < high:
+            return label
+    return AGE_BINS[-1][2]
 
 
 def parse_args():
@@ -56,6 +87,9 @@ def parse_args():
     parser.add_argument("--det-model", default="buffalo_s")
     parser.add_argument("--det-size", type=int, default=640)
     parser.add_argument("--min-score", type=float, default=0.5)
+    parser.add_argument("--age-range", action=argparse.BooleanOptionalAction,
+                        default=True,
+                        help="年龄同时显示年龄段，默认开启；--no-age-range 只显示回归值")
     return parser.parse_args()
 
 
@@ -78,14 +112,41 @@ def put(image, text, org, scale, color, thickness=2):
                 color, thickness, cv2.LINE_AA)
 
 
-def draw_face(image, box, lines, color):
-    """画人脸框和自适应文字块（小图自动缩小/换行）"""
+def overlap_area(rect, box):
+    """两个矩形的交集面积，用于标签避让评分"""
+    width = min(rect[2], box[2]) - max(rect[0], box[0])
+    height = min(rect[3], box[3]) - max(rect[1], box[1])
+    return max(0, width) * max(0, height)
+
+
+def draw_face(image, box, lines, color, x_limits=None, avoid_boxes=None):
+    """画人脸框和自适应文字块（小图自动缩小/换行）
+
+    参数:
+        x_limits: 可选 (left, right)，标签块允许使用的水平范围；
+                  默认使用整幅图像宽度。
+        avoid_boxes: 可选，需要避让的其他人脸框；标签优先放在
+                     框上方，若会压到其它人脸则改放框下方。
+
+    返回:
+        标签块矩形 (x1, y1, x2, y2)，供上层做碰撞检查。
+    """
     x1, y1, x2, y2 = [int(round(value)) for value in box]
     cv2.rectangle(image, (x1, y1), (x2, y2), color, 3)
 
     font = cv2.FONT_HERSHEY_SIMPLEX
     thickness = 2
-    max_width = max(60, image.shape[1] - 8)
+    image_width = image.shape[1]
+    if x_limits is None:
+        left, right = 0, image_width
+    else:
+        left, right = (int(round(value)) for value in x_limits)
+        # 人脸很多时列宽可能退化，夹到图像范围内避免负宽度
+        left = max(0, min(image_width, left))
+        right = max(0, min(image_width, right))
+    usable_width = max(1, right - left)
+    # 列内留出边距，避免相邻两列的标签块贴在一起
+    max_width = max(60, usable_width - LABEL_GAP)
 
     # 兼容纯字符串行和 (文本, 颜色) 行
     normalized = []
@@ -98,8 +159,8 @@ def draw_face(image, box, lines, color):
     def width_of(text, scale):
         return cv2.getTextSize(text, font, scale, thickness)[0][0]
 
-    scale = 1.1
-    while (scale > 0.35
+    scale = LABEL_MAX_SCALE
+    while (scale > LABEL_MIN_SCALE
            and max(width_of(text, scale) for text, _ in normalized) > max_width):
         scale -= 0.05
 
@@ -120,20 +181,71 @@ def draw_face(image, box, lines, color):
             wrapped.append((current, line_color))
 
     line_height = max(16, int(34 * scale / 1.1))
-    block_w = max(width_of(text, scale) for text, _ in wrapped) + 10
+    # 块宽不能超过可用列宽，否则会压到相邻列
+    block_w = min(max(width_of(text, scale) for text, _ in wrapped) + 10,
+                  usable_width)
     block_h = line_height * len(wrapped) + 8
-    text_x = max(0, min(x1, image.shape[1] - block_w))
+    text_x = max(left, min(x1, right - block_w))
+    text_x = max(0, min(text_x, image_width - block_w))
+
+    # 候选位置按优先级排列：框上方优先，其次框下方
+    candidates = []
     if y1 - block_h - 6 >= 0:
-        text_y = y1 - 6
-    else:
-        text_y = min(image.shape[0], y2 + block_h + 6)
-    text_y = max(block_h, text_y)
+        candidates.append(y1 - 6)
+    if y2 + block_h + 6 <= image.shape[0]:
+        candidates.append(y2 + block_h + 6)
+    if not candidates:
+        # 上下空间都不够时夹到图内，保证文字仍然可见
+        candidates.append(max(block_h, min(image.shape[0],
+                                           y2 + block_h + 6)))
+
+    def overlap_with_other_faces(text_y):
+        rect = (text_x, text_y - block_h, text_x + block_w, text_y)
+        return sum(overlap_area(rect, other) for other in (avoid_boxes or ()))
+
+    # 重叠面积相同时保留更靠前的候选（即框上方）
+    text_y = min(candidates, key=overlap_with_other_faces)
 
     cv2.rectangle(image, (text_x, text_y - block_h), (text_x + block_w, text_y),
                   (0, 0, 0), -1)
     for index, (text, line_color) in enumerate(wrapped):
         baseline = text_y - block_h + line_height * (index + 1) - 4
         put(image, text, (text_x + 5, baseline), scale, line_color, thickness)
+    return text_x, text_y - block_h, text_x + block_w, text_y
+
+
+def draw_faces(image, items):
+    """批量绘制人脸框与标签：按水平顺序分列，避免标签互相压盖
+
+    参数:
+        items: 每项为 {"box": 人脸框, "lines": 文字行, "color": 颜色}
+
+    返回:
+        每张脸的标签块矩形，顺序与 items 一致。
+    """
+    count = len(items)
+    if count == 0:
+        return []
+
+    # 按人脸中心 x 排序后均分列宽；每列只放一张脸的标签，
+    # 标签块宽度限制在本列内，因此多张脸也不会横向重叠。
+    width = image.shape[1]
+    column_width = width / count
+    order = sorted(range(count),
+                   key=lambda index: (items[index]["box"][0]
+                                      + items[index]["box"][2]))
+
+    rects = [None] * count
+    for rank, index in enumerate(order):
+        left = rank * column_width + LABEL_GAP
+        right = (rank + 1) * column_width - LABEL_GAP
+        item = items[index]
+        avoid_boxes = [other["box"] for other_index, other in enumerate(items)
+                       if other_index != index]
+        rects[index] = draw_face(image, item["box"], item["lines"],
+                                 item["color"], x_limits=(left, right),
+                                 avoid_boxes=avoid_boxes)
+    return rects
 
 
 def load_db(db_path: Path):
@@ -164,13 +276,15 @@ def parse_prefix_map(text):
     return mapping
 
 
-def face_lines(identity, score, known, age, sex, sex_prob, expression_top3):
+def face_lines(identity, score, known, age, sex, sex_prob,
+               expression, expression_prob, age_range=None):
     color = GREEN if known else ORANGE
+    # 开启年龄段时只显示区间，关闭时才显示回归值，两者不同时出现
+    age_text = age_range if age_range is not None else f"{age:.1f}"
     lines = [
         (f"rec: {identity} {score:.3f}", color),
-        (f"age: {age:.1f}  sex: {sex} ({sex_prob:.2f})", GRAY),
-        ("expr: " + " | ".join(f"{name} {prob:.2f}"
-                               for name, prob in expression_top3), GRAY),
+        (f"age: {age_text}  sex: {sex} ({sex_prob:.2f})", GRAY),
+        (f"expr: {expression} {expression_prob:.2f}", GRAY),
     ]
     return lines
 
@@ -299,7 +413,7 @@ def main():
 
         record = {"file": path.name, "img": image, "face": None, "det": 0.0,
                   "identity": "unknown", "best_name": "-", "score": 0.0,
-                  "status": "no_face", "sex": "-", "age": "-",
+                  "status": "no_face", "sex": "-", "age": "-", "age_range": "-",
                   "expression": "-", "expr_conf": None, "truth": truth or "-",
                   "genuine": None, "impostor": None, "face_count": len(face_items)}
 
@@ -308,6 +422,7 @@ def main():
             put(image, "det: no face", (44, 100), 2.0, ORANGE, 3)
         else:
             primary = None
+            draw_items = []
             for index, (box, crop, det_score, keypoints) in enumerate(face_items):
                 result = edge.analyze_from_crop(crop)
                 embedding = result["embedding"]
@@ -315,6 +430,8 @@ def main():
                 best = names[int(sims.argmax())]
                 score = float(sims.max())
                 known = score >= args.threshold
+                age_range = (format_age_range(result["age"])
+                             if args.age_range else None)
 
                 if primary is None:
                     same = np.array([name == truth for name in names]) if truth else None
@@ -324,11 +441,12 @@ def main():
                     primary = {"box": box, "det": det_score, "best": best,
                                "score": score, "known": known, "result": result,
                                "genuine": genuine, "impostor": impostor,
-                               "keypoints": keypoints}
+                               "keypoints": keypoints, "age_range": age_range}
 
                 lines = face_lines(best if known else "unknown", score, known,
                                    result["age"], result["gender"],
-                                   result["gender_prob"], result["expression_top3"])
+                                   result["gender_prob"], result["expression"],
+                                   result["expression_prob"], age_range=age_range)
                 det_text = ("det: fallback" if det_score <= 0.0
                             else f"det: face {det_score:.3f}")
                 lines.insert(0, (det_text, GRAY if index else
@@ -338,7 +456,10 @@ def main():
                     for x, y in keypoints:
                         cv2.circle(image, (int(x), int(y)), 7, YELLOW, -1, cv2.LINE_AA)
                         cv2.circle(image, (int(x), int(y)), 7, (0, 0, 0), 1, cv2.LINE_AA)
-                draw_face(image, box, lines, color)
+                draw_items.append({"box": box, "lines": lines, "color": color})
+
+            # 汇总所有脸后再布局，才能按列分配宽度、避免标签互相压盖
+            draw_faces(image, draw_items)
 
             if primary is not None:
                 record.update(
@@ -348,12 +469,15 @@ def main():
                     status="known" if primary["known"] else "unknown",
                     sex=primary["result"]["gender"],
                     age=f"{primary['result']['age']:.1f}",
+                    age_range=primary["age_range"] or "-",
                     expression=primary["result"]["expression"],
                     expr_conf=primary["result"]["expression_prob"],
                     genuine=primary["genuine"], impostor=primary["impostor"])
+                age_text = (record["age"] if record["age_range"] == "-"
+                            else record["age_range"])
                 print(f"{path.name:<36} truth={truth or '-':<8} face{len(face_items)}  "
                       f"det={record['det']:.3f}  {record['best_name']}  "
-                      f"{record['score']:.3f}  {record['sex']} {record['age']}  "
+                      f"{record['score']:.3f}  {record['sex']} {age_text}  "
                       f"{record['expression']}  {'识别' if primary['known'] else '低于阈值'}")
 
         record["img"] = image
@@ -364,12 +488,13 @@ def main():
     with open(out_dir / "results.csv", "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
         writer.writerow(["file", "status", "identity", "best_name", "confidence",
-                         "det_score", "sex", "age", "expression", "expr_conf",
-                         "truth", "genuine_score", "impostor_score", "face_count"])
+                         "det_score", "sex", "age", "age_range", "expression",
+                         "expr_conf", "truth", "genuine_score", "impostor_score",
+                         "face_count"])
         for r in records:
             writer.writerow([r["file"], r["status"], r["identity"], r["best_name"],
                              f"{r['score']:.4f}", f"{r['det']:.4f}", r["sex"], r["age"],
-                             r["expression"],
+                             r["age_range"], r["expression"],
                              "-" if r["expr_conf"] is None else f"{r['expr_conf']:.4f}",
                              r["truth"],
                              "-" if r["genuine"] is None else f"{r['genuine']:.4f}",
@@ -411,7 +536,8 @@ def main():
                         cv2.FONT_HERSHEY_SIMPLEX, 0.66, GRAY, 2, cv2.LINE_AA)
             cv2.putText(sheet, f"rec: {r['identity']} {r['score']:.3f}", (x0, y0 + 70),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.72, color, 2, cv2.LINE_AA)
-            cv2.putText(sheet, f"age: {r['age']}  sex: {r['sex']}", (x0, y0 + 112),
+            age_text = r["age"] if r["age_range"] == "-" else r["age_range"]
+            cv2.putText(sheet, f"age: {age_text}  sex: {r['sex']}", (x0, y0 + 112),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.66, GRAY, 2, cv2.LINE_AA)
             cv2.putText(sheet, f"expr: {r['expression']} "
                                f"{0.0 if r['expr_conf'] is None else r['expr_conf']:.2f}",

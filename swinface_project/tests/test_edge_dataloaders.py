@@ -11,7 +11,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import torch
 from PIL import Image
 from easydict import EasyDict as edict
-from analysis import get_edge_train_dataloader, get_edge_val_dataloader
+from analysis import (get_edge_train_dataloader, get_edge_val_dataloader,
+                      _build_expression_sampler)
 
 
 def make_img(path, size=(112, 112)):
@@ -57,7 +58,7 @@ def main():
                     val_num_ids=1, num_val_pairs=2,
                     test_num_ids=1, test_num_pairs=2,
                     utk_val_ratio=0.2, utk_test_ratio=0.2,
-                    AUG_REPROB=0.0)
+                    AUG_REPROB=0.0, AUG_RANDAUGMENT_OPS=2)
 
         dl_rec = get_edge_train_dataloader("recognition", cfg)
         images, labels = next(iter(dl_rec))
@@ -91,12 +92,27 @@ def main():
             iter(get_edge_val_dataloader("expression", cfg, split="test")))
         assert test_images.shape[1:] == (3, 112, 112) and int(test_labels.max()) <= 6
 
-        # 识别任务不得使用强几何形变（spec 5.1），UTK/RAF 仍使用
+        # 识别任务不得使用强几何形变（spec 5.1），UTK 仍使用
         rec_ops = [type(op).__name__ for op in dl_rec.dataset.transform.transforms]
         utk_ops = [type(op).__name__ for op in dl_utk.dataset.transform.transforms]
         assert "RandomHorizontalFlip" in rec_ops
         assert "RandomAffine" not in rec_ops, rec_ops
         assert "RandomAffine" in utk_ops, utk_ops
+
+        # 表情增强对齐原版：保留 RandAugment，不做 RandomAffine
+        expr_ops = [type(op).__name__ for op in dl_raf.dataset.transform.transforms]
+        assert "RandomAffine" not in expr_ops, expr_ops
+        assert "RandAugment" in expr_ops, expr_ops
+
+        # 50:50 加权采样：100/900 两个合成数据集，期望各占一半
+        raf_ds = torch.utils.data.TensorDataset(torch.zeros(100, 1))
+        aff_ds = torch.utils.data.TensorDataset(torch.zeros(900, 1))
+        sampler = _build_expression_sampler(
+            [raf_ds, aff_ds], edict(expression_raf_ratio=0.5))
+        indices = list(iter(sampler))
+        raf_fraction = sum(index < 100 for index in indices) / len(indices)
+        assert 0.42 <= raf_fraction <= 0.58, raf_fraction
+        assert _build_expression_sampler([raf_ds, aff_ds], edict()) is None
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print("PASS")

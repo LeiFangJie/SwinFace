@@ -10,6 +10,7 @@ import os
 
 from typing import Iterable
 from torchvision import transforms
+from torch.utils.data import WeightedRandomSampler
 from utils.utils_distributed_sampler import DistributedSampler
 from utils.utils_distributed_sampler import get_dist_info
 
@@ -34,6 +35,45 @@ def build_train_transform(config):
             saturation=color_jitter, hue=0.05))
     operations.append(transforms.Resize([image_size, image_size]))
     # RandAugment 作用在 PIL 图像上，必须放在 ToTensor 之前
+    rand_ops = getattr(config, "AUG_RANDAUGMENT_OPS", 0)
+    if rand_ops and rand_ops > 0:
+        operations.append(transforms.RandAugment(
+            num_ops=int(rand_ops),
+            magnitude=getattr(config, "AUG_RANDAUGMENT_MAGNITUDE", 9),
+            num_magnitude_bins=getattr(config, "AUG_RANDAUGMENT_BINS", 11)))
+    operations.extend([
+        transforms.ToTensor(),
+        transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
+    ])
+    erase_prob = getattr(config, "AUG_REPROB", 0.0)
+    if erase_prob and erase_prob > 0:
+        operations.append(transforms.RandomErasing(p=erase_prob, value=0))
+    return transforms.Compose(operations)
+
+
+def build_expression_transform(config, affine_degrees=0.0):
+    """表情训练增强：对齐原版 SwinFace，默认不做随机仿射/裁剪
+
+    原版使用 scale=(1.0, 1.0)、ratio=(1.0, 1.0)，即只缩放到 112；
+    额外的几何形变会改变嘴角、眉毛等表情关键区域，因此默认关闭。
+    AffectNet 的姿势/尺度变化更大，可传 affine_degrees=5 加轻度仿射。
+    """
+    image_size = getattr(config, "img_size", 112)
+    color_jitter = getattr(config, "AUG_COLOR_JITTER", 0.4)
+    operations = [
+        transforms.Resize(
+            [image_size, image_size],
+            interpolation=transforms.InterpolationMode.BICUBIC),
+        transforms.RandomHorizontalFlip(),
+    ]
+    if affine_degrees and affine_degrees > 0:
+        operations.append(transforms.RandomAffine(
+            degrees=float(affine_degrees),
+            translate=(0.02, 0.02), scale=(0.98, 1.02)))
+    if color_jitter and color_jitter > 0:
+        operations.append(transforms.ColorJitter(
+            brightness=color_jitter, contrast=color_jitter,
+            saturation=color_jitter, hue=0.05))
     rand_ops = getattr(config, "AUG_RANDAUGMENT_OPS", 0)
     if rand_ops and rand_ops > 0:
         operations.append(transforms.RandAugment(
@@ -194,12 +234,14 @@ def _build_edge_age_gender_datasets(config, split, transform):
     return datasets
 
 
-def _build_edge_expression_datasets(config, split, transform):
+def _build_edge_expression_datasets(config, split, transform,
+                                    affectnet_transform=None):
     """构建表情任务的数据集列表（RAF 必选，AffectNet 可选）
 
     split: "train" / "val" / "test"
         train/val 使用 RAF train 的分层划分；test 使用 RAF 官方 test。
         AffectNet 直接使用同名划分。
+    affectnet_transform: 仅训练期使用；为 None 时与 RAF 共用 transform。
     """
     datasets = [RAFCSVDataset(
         config.raf_dir, split=split,
@@ -210,8 +252,33 @@ def _build_edge_expression_datasets(config, split, transform):
     affectnet_dir = getattr(config, "affectnet_dir", None)
     if affectnet_dir:
         datasets.append(AffectNetDataset(
-            affectnet_dir, split=split, transform=transform))
+            affectnet_dir, split=split,
+            transform=affectnet_transform or transform))
     return datasets
+
+
+def _build_expression_sampler(datasets, config):
+    """按 RAF 目标占比构建加权采样器
+
+    datasets 的第一个元素固定为 RAF，后续为 AffectNet。
+    `expression_raf_ratio=0.5` 表示每个 batch 期望一半来自 RAF；
+    未配置或只有一个数据集时返回 None，保持原来的自然采样。
+    """
+    datasets = [dataset for dataset in datasets if dataset is not None]
+    ratio = getattr(config, "expression_raf_ratio", None)
+    if ratio is None or len(datasets) < 2:
+        return None
+    ratio = float(ratio)
+    if not 0.0 < ratio < 1.0:
+        raise ValueError(f"expression_raf_ratio 必须在 0~1 之间，收到: {ratio}")
+    sizes = [len(dataset) for dataset in datasets]
+    total = sum(sizes)
+    raf_size = sizes[0]
+    other_size = total - raf_size
+    weights = [ratio / raf_size] * raf_size
+    if other_size > 0:
+        weights.extend([(1.0 - ratio) / other_size] * other_size)
+    return WeightedRandomSampler(weights, num_samples=total, replacement=True)
 
 
 def get_edge_train_dataloader(data_choose, config):
@@ -220,6 +287,7 @@ def get_edge_train_dataloader(data_choose, config):
     data_choose: "recognition" / "age_gender"（别名 "utk_face"）/ "expression"
     """
     os.makedirs(config.cache_dir, exist_ok=True)
+    sampler = None
     if data_choose == "recognition":
         # 识别任务不做几何形变，避免破坏对齐人脸的类内紧致度
         transform = build_recognition_transform(config)
@@ -238,9 +306,18 @@ def get_edge_train_dataloader(data_choose, config):
             _build_edge_age_gender_datasets(config, "train", transform))
         batch_size = config.age_gender_bz
     elif data_choose == "expression":
-        transform = build_train_transform(config)
-        dataset = _combine_datasets(
-            _build_edge_expression_datasets(config, "train", transform))
+        # RAF 是对齐裁剪图，只用轻量增强；AffectNet 姿势/尺度变化更大，
+        # 额外加轻度仿射，避免去掉几何增强后 AffectNet 掉点。
+        raf_transform = build_expression_transform(config)
+        affectnet_transform = build_expression_transform(
+            config,
+            affine_degrees=getattr(config,
+                                   "expression_affectnet_affine_degrees", 5.0))
+        expression_datasets = _build_edge_expression_datasets(
+            config, "train", raf_transform,
+            affectnet_transform=affectnet_transform)
+        dataset = _combine_datasets(expression_datasets)
+        sampler = _build_expression_sampler(expression_datasets, config)
         batch_size = config.expression_bz
     else:
         raise ValueError(f"未知的训练数据集: {data_choose}")
@@ -253,7 +330,8 @@ def get_edge_train_dataloader(data_choose, config):
         num_workers = getattr(config, "num_workers", 0)
 
     return torch.utils.data.DataLoader(
-        dataset, batch_size=batch_size, shuffle=True, drop_last=True,
+        dataset, batch_size=batch_size,
+        sampler=sampler, shuffle=sampler is None, drop_last=True,
         num_workers=num_workers, pin_memory=True,
         persistent_workers=num_workers > 0)
 
@@ -267,15 +345,24 @@ def get_edge_val_dataloader(data_choose, config, split="val"):
     if split not in ("val", "test"):
         raise ValueError(f"split 只能是 val 或 test，收到: {split}")
     transform = build_val_transform(config)
+    dataset_sizes = None
     if data_choose in ("age_gender", "utk_face"):
         dataset = _combine_datasets(
             _build_edge_age_gender_datasets(config, split, transform))
     elif data_choose == "expression":
-        dataset = _combine_datasets(
-            _build_edge_expression_datasets(config, split, transform))
+        expression_datasets = _build_edge_expression_datasets(
+            config, split, transform)
+        dataset = _combine_datasets(expression_datasets)
+        # 记录各子数据集样本数（RAF 在前、AffectNet 在后），
+        # 供 evaluate_raf 按数据集等权计算表情指标。
+        dataset_sizes = [len(item) for item in expression_datasets
+                         if item is not None]
     else:
         raise ValueError(f"未知的验证数据集: {data_choose}")
 
-    return torch.utils.data.DataLoader(
+    data_loader = torch.utils.data.DataLoader(
         dataset, batch_size=config.val_batch_size, shuffle=False, drop_last=False,
         num_workers=min(getattr(config, "num_workers", 0), 2), pin_memory=True)
+    if dataset_sizes is not None:
+        data_loader.dataset_sizes = dataset_sizes
+    return data_loader

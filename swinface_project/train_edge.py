@@ -23,7 +23,7 @@ except ImportError:  # tqdm 可选，缺失时退回普通循环
     tqdm = None
 
 from analysis import get_edge_train_dataloader, get_edge_val_dataloader
-from analysis.losses import AgeLoss
+from analysis.losses import AgeLoss, FocalLoss
 from analysis.verification import evaluate_utk_face, evaluate_raf
 from dataset import build_ms1m_index
 from edge_classifier import MarginSoftmaxHead
@@ -111,6 +111,22 @@ def load_model_weights(path, model):
     return path
 
 
+def load_init_weights(path, model, head):
+    """加载初始化权重：模型 + 识别分类头，不加载优化器/调度器状态
+
+    只加载模型、不加载分类头会让 8.5 万类分类器从随机初始化开始，
+    识别损失在微调初期会骤增并扰动主干，因此这里一并加载。
+    """
+    checkpoint = torch.load(path, map_location="cpu")
+    model_state = checkpoint.get("state_dict_model", checkpoint)
+    model.load_state_dict(model_state)
+    head_state = checkpoint.get("state_dict_softmax_fc")
+    if head_state is None:
+        logging.warning("初始化权重缺少 state_dict_softmax_fc，识别分类头保持随机初始化")
+        return
+    head.load_state_dict(head_state)
+
+
 def evaluate_all(model, cfg, pair_images, pair_issame, age_loader, expr_loader, device):
     """运行四任务验证并计算综合评分"""
     start = time.time()
@@ -119,7 +135,8 @@ def evaluate_all(model, cfg, pair_images, pair_issame, age_loader, expr_loader, 
     after_rec = time.time()
     utk = evaluate_utk_face(model, age_loader, device=device)
     after_age = time.time()
-    raf = evaluate_raf(model, expr_loader, device=device)
+    raf = evaluate_raf(model, expr_loader, device=device,
+                       dataset_sizes=getattr(expr_loader, "dataset_sizes", None))
     after_expr = time.time()
     logging.info("验证耗时: 识别 %.1fs, 年龄/性别 %.1fs, 表情 %.1fs",
                  after_rec - start, after_age - after_rec, after_expr - after_age)
@@ -128,6 +145,7 @@ def evaluate_all(model, cfg, pair_images, pair_issame, age_loader, expr_loader, 
              + w_gender * utk["gender_acc"]
              + w_expr * raf["expression_acc1"]
              + w_age * max(0.0, 1.0 - utk["age_mae"] / cfg.age_mae_scale))
+    expr_per = raf.get("expression_acc1_per_dataset")
     return {
         "rec_acc": recognition["acc"],
         "rec_tar_far_1e-3": recognition["tar_far_1e-3"],
@@ -137,16 +155,26 @@ def evaluate_all(model, cfg, pair_images, pair_issame, age_loader, expr_loader, 
         "expr_acc1": raf["expression_acc1"],
         "expr_acc5": raf["expression_acc5"],
         "expr_loss": raf["expression_loss"],
+        "expr_acc1_weighted": raf.get("expression_acc1_weighted"),
+        "expr_acc1_raf": expr_per[0] if expr_per else None,
+        "expr_acc1_affectnet": (expr_per[1]
+                                if expr_per and len(expr_per) > 1 else None),
         "score": score,
     }
 
 
 def format_metrics(metrics):
     """把验证指标格式化为单行，避免整段 dict 难以阅读"""
+    expr_text = f"expr_acc1 {metrics['expr_acc1']:.4f}"
+    if metrics.get("expr_acc1_raf") is not None:
+        expr_text += f" (raf {metrics['expr_acc1_raf']:.4f}"
+        if metrics.get("expr_acc1_affectnet") is not None:
+            expr_text += f", aff {metrics['expr_acc1_affectnet']:.4f}"
+        expr_text += ")"
     return (f"rec_acc {metrics['rec_acc']:.4f} | "
             f"age_mae {metrics['age_mae']:.2f} | "
             f"gender_acc {metrics['gender_acc']:.4f} | "
-            f"expr_acc1 {metrics['expr_acc1']:.4f} | "
+            f"{expr_text} | "
             f"expr_acc5 {metrics['expr_acc5']:.4f} | "
             f"score {metrics['score']:.4f}")
 
@@ -270,8 +298,12 @@ def build_training_components(cfg, num_classes, device):
     criteria = {
         "age": AgeLoss(total_iter=cfg.total_step, sigma=cfg.age_sigma),
         "gender": torch.nn.CrossEntropyLoss(label_smoothing=cfg.gender_label_smoothing),
-        "expression": torch.nn.CrossEntropyLoss(
-            label_smoothing=cfg.expression_label_smoothing),
+        "expression": (FocalLoss(
+            gamma=getattr(cfg, "expression_focal_gamma", 1.5),
+            label_smoothing=cfg.expression_label_smoothing)
+            if getattr(cfg, "expression_use_focal", False)
+            else torch.nn.CrossEntropyLoss(
+                label_smoothing=cfg.expression_label_smoothing)),
     }
     optimizer = build_optimizer(model, head, cfg)
     scheduler = build_scheduler(optimizer, "cosine", warmup_lr=cfg.warmup_lr,
@@ -471,6 +503,9 @@ def main(args):
         run_eval_only(args, cfg, device)
         return
 
+    if args.resume and args.init_weight:
+        raise ValueError("--resume 与 --init-weight 不能同时使用")
+
     data = build_data(cfg)
     # 读取 total_step 并打印各任务的等效遍数，便于核对
     steps_per_pass = build_training_plan(cfg, data)
@@ -480,6 +515,9 @@ def main(args):
 
     model, head, criteria, optimizer, scheduler = build_training_components(
         cfg, data.num_train_classes, device)
+    if args.init_weight:
+        load_init_weights(args.init_weight, model, head)
+        logging.info("已加载初始化权重（模型 + 识别分类头）: %s", args.init_weight)
 
     start_step = 0
     best_score = -1.0
@@ -506,5 +544,7 @@ if __name__ == "__main__":
     parser.add_argument("--resume", action="store_true", help="从最新 checkpoint 续训")
     parser.add_argument("--eval-only", action="store_true", help="只运行评估后退出")
     parser.add_argument("--weight", type=str, default=None, help="--eval-only 时指定权重文件")
+    parser.add_argument("--init-weight", type=str, default=None,
+                        help="训练前加载模型权重与识别分类头（不含优化器/调度器状态）")
     parser.add_argument("--device", type=str, default="cuda")
     main(parser.parse_args())

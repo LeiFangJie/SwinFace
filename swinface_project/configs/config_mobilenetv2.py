@@ -56,12 +56,12 @@ config.pretrained = True
 config.img_size = 112
 # 每个身份最多保留的图片数；保留全部 84,742 个身份，只减少每身份样本
 config.rec_max_images_per_id = 10
-# 识别任务的每步图片数；配合每身份 10 张，识别集走完一遍约 8,711 步
-config.recognition_bz = 96
+# 识别任务的每步图片数；配合每身份 10 张，识别集走完一遍约 10,331 步
+config.recognition_bz = 80
 # 年龄/性别任务的每步图片数
 config.age_gender_bz = 20
 # 表情任务的每步图片数
-config.expression_bz = 24
+config.expression_bz = 40
 # 验证时每步图片数
 config.val_batch_size = 128
 # UTK / Adience / RAF / AffectNet 小数据集的子进程数
@@ -93,15 +93,16 @@ config.adience_test_fold = 4
 # 训练步数（一步 = 三路各取一个 batch 后做一次参数更新）
 # -----------------------------------------------------------------------------
 
-# 总训练步数；当前 17216 步 = 识别集 82.6 万 ÷ batch 96 × 2 遍
-config.total_step = 17216
+# 总训练步数；当前 25000 步 = 识别集 82.6 万 ÷ batch 80 × 2.42 遍
+config.total_step = 25000
 # 预热步数，约为总步数的 5%
-config.warmup_step = 861
+config.warmup_step = 1250
 # 以下为换算后的参考信息，由数据量和 batch 决定，不需要配置：
-#   识别    : 每遍 8,608 步，共 2 遍
-#   年龄/性别: 每遍 1,500 步，共约 11.5 遍
-#   表情    : 每遍 1,868 步，共约 9.2 遍
+#   识别    : 每遍 10,331 步，共约 2.42 遍
+#   年龄/性别: 每遍 1,501 步，共约 16.7 遍
+#   表情    : 每遍 1,121 步，共约 22.3 遍
 # 表情训练集 = RAF train 的 90%（11,046）+ AffectNet train（33,788）
+# RAF/AffectNet 按 50:50 采样，RAF 实际约 45 遍、AffectNet 约 15 遍
 # 修改 rec_max_images_per_id 或任一 batch 后，需重新计算 total_step；
 # 启动日志会打印实际各任务遍数，方便核对。
 
@@ -170,13 +171,21 @@ config.age_loss_weight = 0.05
 # 性别损失权重
 config.gender_loss_weight = 1.0
 # 表情损失权重
-config.expression_loss_weight = 1.5
+config.expression_loss_weight = 2.0
+# 是否使用 FocalLoss 训练表情；AffectNet 噪声较大，当前先用 CE
+config.expression_use_focal = False
+# FocalLoss 的聚焦参数 gamma，越大越关注难样本
+config.expression_focal_gamma = 1.5
+# 表情训练采样中 RAF 的目标占比；0.5 表示 RAF/AffectNet 各占一半
+config.expression_raf_ratio = 0.5
+# AffectNet 表情训练的轻度随机仿射角度；RAF 不加，0 表示不启用
+config.expression_affectnet_affine_degrees = 5.0
 
 # -----------------------------------------------------------------------------
 # 评估与保存
 # -----------------------------------------------------------------------------
 
-# 综合评分权重：识别准确率 / 性别准确率 / 表情准确率 / 年龄得分
-config.score_weights = (0.40, 0.25, 0.25, 0.10)
+# 综合评分权重，顺序为 (识别, 性别, 表情, 年龄)：识别 0.40，其余三项各 0.20
+config.score_weights = (0.40, 0.20, 0.20, 0.20)
 # 年龄 MAE 归一化尺度：score 中年龄项 = max(0, 1 - MAE / 该值)
 config.age_mae_scale = 20.0

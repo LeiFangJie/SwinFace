@@ -1,6 +1,6 @@
 # SUMMARY — SwinFace 轻量化改造（MobileNetV2 边缘端 4 任务模型）
 
-> 日期：2026-12-05  
+> 日期：2026-12-05（更新 2026-12-08）  
 > 分支：`feature/edge-mobilenetv2-4task`（基于 `main`，未合并）  
 > 设计文档：`docs/superpowers/specs/2026-12-04-mobilenetv2-multitask-edge-design.md`  
 > 实施计划：`docs/superpowers/plans/2026-12-04-mobilenetv2-multitask-edge.md`
@@ -97,44 +97,46 @@
 
 | 项目 | 值 |
 |---|---|
-| 总 batch | 140（识别 96 + 年龄/性别 20 + 表情 24） |
+| 总 batch | 140（识别 80 + 年龄/性别 20 + 表情 40） |
 | 识别采样 | 每身份最多 10 张，保留全部 83,742 个训练身份 → 826,449 张 |
 | 优化器 | AdamW，`lr=1e-3`，`weight_decay=3e-4`，backbone 学习率 ×0.5 |
-| 调度 | 余弦退火 + 线性 warmup（`warmup_step=861`，构造即进入 warmup 起点） |
+| 调度 | 余弦退火 + 线性 warmup（`warmup_step=1250`），最小 lr 1e-5 |
 | 精度 | FP16（`torch.amp` 新 API） |
-| 步数 | `total_step=17,216`，日志每 200 步，验证每 2000 步，保存每 2000 步 |
-| 数据增强 | ColorJitter 0.4；RandAugment(num_ops=2, magnitude=9, num_magnitude_bins=11)；RandomErasing 0.25 |
-| 损失 | 识别 CosFace(s=64, m=1.0/0.0/0.4)；年龄 `AgeLoss(sigma=3)`；性别 CE(0.05)；表情 CE(0.1) |
-| 损失权重 | 识别 1.0 / 年龄 0.05 / 性别 1.0 / 表情 1.5 |
-| 最佳模型评分 | `0.40*rec_acc + 0.25*gender_acc + 0.25*expr_acc1 + 0.10*max(0, 1-age_mae/20)` |
-| 预计训练时长 | 约 5 小时（RTX 5060 Laptop，稳态约 1 秒/步） |
+| 步数 | `total_step=25,000`，日志每 200 步，验证每 2000 步，保存每 2000 步 |
+| 数据增强 | 识别/年龄性别：ColorJitter 0.4、RandAugment(2 ops, magnitude 9, 11 bins)、RandomErasing 0.25、bicubic；表情：RAF 不做几何形变，AffectNet 加轻度 RandomAffine(±5° / 平移 2% / 缩放 0.98~1.02)，其余同上 |
+| 表情采样 | RAF-DB : AffectNet = **50 : 50**（`WeightedRandomSampler`，按数据集总权重归一、替换采样） |
+| 损失 | 识别 CosFace(s=64, m=1.0/0.0/0.4)；年龄 LDSLoss(sigma=3)；性别 CE(0.05)；表情 CE(0.1)（focal 开关默认关闭） |
+| 训练损失权重 | 识别 1.0 / 年龄 0.05 / 性别 1.0 / 表情 2.0（直接作用于反传） |
+| 最佳模型评分 | `0.40*rec_acc + 0.20*gender_acc + 0.20*expr_acc1 + 0.20*max(0, 1-age_mae/20)`；仅用于 val 选型，不反传；`expr_acc1` 为 RAF/AffectNet 按数据集 50:50 等权 |
+| 训练时长 | 约 7.8 小时（2026-12-07 14:37 → 22:25，含每 2000 步验证；稳态约 0.7~1.2 秒/步） |
 
 **数据淹没处理**
 
 训练时长统一用步数表达（不用 epoch，三路数据长度不同会产生歧义）：
 
-| 任务 | 每步图片 | 每遍步数 | 17,216 步时遍数 |
+| 任务 | 每步图片 | 每遍步数 | 25,000 步时遍数 |
 |---|---|---|---|
-| 识别 | 96 | 8,608 | 2.0 遍 |
-| 年龄/性别 | 20 | 1,500 | 11.5 遍 |
-| 表情 | 24 | 1,868 | 9.2 遍 |
+| 识别 | 80 | 10,330 | 2.4 遍 |
+| 年龄/性别 | 20 | 1,500 | 16.7 遍 |
+| 表情 | 40 | 1,120 | 22.3 遍 |
 
 - 每步三路都参与，梯度份额稳定；不是按频率稀疏采样；
 - 总步数与各任务遍数在启动日志打印，便于核对数据覆盖情况；
-- 识别池从 575 万降到 82.6 万、属性池从 3.4 万扩到 7.5 万，比例从约 169:1 降到约 11:1，落在原版 SwinFace 的健康区间。
+- 表情训练池 44,834 张（RAF 11,046 + AffectNet 33,788）按数据集 50:50 采样，实际覆盖约 **RAF 45 遍、AffectNet 15 遍**；
+- 识别:年龄/性别 = 4:1、识别:表情 = 2:1（按每步图片数），属性与表情任务不会因识别池大而被淹没。
 
 **显存与速度**
 
 - 8GB 显存卡上，总 batch 超过约 160 会触发系统内存回退：
   - 总 batch 320：forward 峰值 13.7GB，约 **24 秒/步**；
-  - 总 batch 140：峰值约 **7GB**，约 **1 秒/步**。
-- 第一步约 54 秒（CUDA/驱动初始化），后续稳态约 1 秒/步；
-- 验证约 59~98 秒（最终 test 约 101 秒）；
+  - 总 batch 140：峰值约 **7GB**，约 **0.7~1.2 秒/步**。
+- 第一步约 54 秒（CUDA/驱动初始化），后续稳态约 0.7~1.2 秒/步；
+- 验证约 60~120 秒（最终 test 约 145 秒）；
 - 每次验证前清空梯度并 `torch.cuda.empty_cache()`，避免训练态约 7GB 缓存与验证分配叠加，导致第二次验证从 68 秒劣化到 11 分钟。
 
 **Windows 适配要点**
 - 识别集 `num_workers=0`（MS1MV2 路径表巨大，spawn 子进程会复制数百万路径导致内存耗尽）；UTK/Adience/RAF/AffectNet 用 2 个 worker；
-- 验证图一次性预加载为 `uint8` 数组（约 431MB），两次验证实测约 98 秒 / 59 秒；
+- 验证图一次性预加载为 `uint8` 数组（约 431MB），训练期两次验证实测约 60~120 秒；
 - 不安装任何新依赖（无 pytest / timm / mxnet / pandas），测试均为纯 Python 脚本。
 
 ---
@@ -144,7 +146,7 @@
 ### 5.1 导出规格
 - 默认：`opset=9`、固定 `batch=1`、TorchScript 导出器（`dynamo=False`，不依赖 onnxscript）；
 - 输入 `input [1,3,112,112]`；输出 `embedding [1,512]`、`age [1,1]`、`gender [1,2]`、`expression [1,7]`；
-- 文件大小 **15.92MB**，与 PyTorch 最大误差 **≈8.9e-16**；
+- 文件路径 `output/mobilenetv2_edge/faceid.onnx`，大小 **15.99MB**，与 PyTorch 最大误差 **≈2.15e-06**；
 - 预处理：`RGB, 112×112, (x/255 - 0.5)/0.5`，NCHW float32。
 
 ### 5.2 导出时的图变换
@@ -177,12 +179,12 @@
 | `swinface_project/edge_classifier.py` | 单卡 MarginSoftmaxHead（8.5 万类） |
 | `swinface_project/train_edge.py` | 单卡 4 任务训练入口（步数计划、数据/模型/训练/评估/保存分函数） |
 | `swinface_project/export_onnx.py` | 单 ONNX 导出、图简化、OVM 校验、数值校验 |
-| `faceid_infer.py` | 单文件 FaceID 推理：检测 → 112 对齐 → ONNX 4 任务 → 1:N → 可视化/CSV/指标 |
+| `faceid_infer.py` | 单文件 FaceID 推理：检测 → 112 对齐 → ONNX 4 任务 → 1:N → 可视化/CSV/指标；年龄回归值 + 可选年龄段（默认开启），表情只显示 top1；多人场景标签按列布局 + 自适应字号 + 上下避让，避免互相压盖 |
 | `faceid_db/build_db.py` | 用 MobileNetV2 ONNX 建库（SQLite） |
 | `faceid_db/edge_onnx.py` | 共享 ONNX 推理封装（embedding/年龄/性别/表情） |
-| `faceid_db/faceid_edge.db` | 5 人 × 24 张 NIR 建库向量（120 条） |
-| `swinface_project/configs/config_mobilenetv2.py` | 边缘端训练配置（逐行注释、真实本地路径、纯步数表达） |
-| `swinface_project/tests/*.py` | 17 个纯 Python 测试脚本 |
+| `faceid_db/faceid_edge.db` | 5 人 × 24 张 NIR 建库向量（120 条）；**当前为旧模型 embedding，新模型必须重建** |
+| `swinface_project/configs/config_mobilenetv2.py` | 边缘端训练配置（逐行注释、真实本地路径、纯步数表达；25,000 步 / 表情 50:50 采样 / 表情损失权重 2.0） |
+| `swinface_project/tests/*.py` | 18 个纯 Python 测试脚本 |
 
 **修改**
 | 文件 | 说明 |
@@ -221,7 +223,7 @@ $py = "C:\Users\admin\miniforge3\envs\insightface\python.exe"
 # 导出单 ONNX（opset9 / batch1）
 & $py export_onnx.py --config configs/config_mobilenetv2 `
     --weight output\mobilenetv2_edge\best_model.pt `
-    --output output\mobilenetv2_edge\face_multitask.onnx
+    --output output\mobilenetv2_edge\faceid.onnx
 
 # 全部测试
 foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
@@ -233,8 +235,16 @@ foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
 & $py faceid_db/build_db.py --data-dir "D:\Annotation\object_detecttion\recognition_test_data" --reset
 
 # 推理 + 1:N + 可视化 + 指标（默认输出 outputs/）
+# 年龄默认只显示年龄段（不显示回归值），表情只显示 top1
 & $py faceid_infer.py --images "D:\Annotation\object_detecttion\face_eyes_26_9_9\images" `
     --n 100 --out outputs\faceid_edge --sheet
+
+# 只显示回归年龄，不显示年龄段
+& $py faceid_infer.py --images "D:\Annotation\object_detecttion\face_eyes_26_9_9\images" `
+    --n 100 --out outputs\faceid_edge_raw --no-age-range
+
+# 说明：不要用 Windows 的 py 启动器，它会绕过当前 conda 环境导致
+# ModuleNotFoundError: No module named 'insightface'；请用 python 或上面的 $py 绝对路径。
 ```
 
 ---
@@ -243,18 +253,25 @@ foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
 
 | 项目 | 结果 |
 |---|---|
-| 单元/冒烟测试 | **17/17 通过** |
+| 单元/冒烟测试 | **18/18 通过** |
 | 数据管线 | 识别 826,449、年龄/性别 30,018、表情 44,834；三路 batch 形状正确 |
 | 三方划分 | MS1M 83,742/1,000/1,000；UTK 19,302/2,400/2,400；Adience 10,716/3,291/3,445；RAF 11,046/1,225/test |
-| 训练计划 | 17,216 步；识别 2.0 遍、年龄/性别 11.5 遍、表情 9.2 遍；warmup 861 步 |
+| 训练计划 | 25,000 步；识别 2.4 遍、年龄/性别 16.7 遍、表情 22.3 遍；warmup 1,250 步 |
 | 评估集 | val：识别 6,000 对 / 年龄 5,691 / 表情 1,923；test：识别 6,000 对 / 年龄 5,845 / 表情 5,867 |
+| 正式训练 | 25,000 步完成，`best_model.pt` @ step 24,999（val score 0.8512） |
+| val 指标（新模型） | rec 0.9317 / age_mae 5.87 / gender 0.9411 / expr 0.7449（RAF 0.8694, AffectNet 0.6203） |
+| test 指标（新模型） | rec 0.9317 / age_mae 6.03 / gender 0.9105 / expr 0.7391（RAF 0.8686, AffectNet 0.6095）/ score 0.8423 |
+| test 对比 baseline | rec 0.9242→**0.9317**（+0.75pt）；gender 0.9013→**0.9105**（+0.92pt）；expr 0.7098→**0.7391**（+2.93pt，RAF +4.43pt / AffectNet +1.43pt）；age_mae 5.96→6.03（-0.07）；score 0.8323→**0.8423**（+1.00pt） |
 | 1/2 步冒烟 | 通过，loss 有限，checkpoint 正常保存，进程正常退出（exit 0） |
-| 训练步速 | 稳态约 1 秒/步（总 batch 140，峰值显存约 7GB） |
-| 验证耗时 | 训练期约 93 秒 / 59 秒；最终 test 约 101 秒（验证前清空梯度 + `empty_cache`） |
+| 训练步速 | 稳态约 0.7~1.2 秒/步（总 batch 140，峰值显存约 7GB） |
+| 验证耗时 | 训练期约 60~120 秒；最终 test 约 145 秒（验证前清空梯度 + `empty_cache`） |
 | 断点续训 | 4 步 → 恢复自 step 3 → 训练至 step 6，通过 |
 | `--eval-only` | 四个任务全部使用 test 划分做最终评估 |
-| FaceID NIR 实测 | 100 张同分布 NIR：MobileNetV2 top-1 0.711 / EER 0.386；buffalo_s top-1 1.000 / EER 0.145 |
-| ONNX 导出 | opset 9、batch 1、15.99MB，与 PyTorch 最大误差 5.72e-06 |
+| FaceID NIR 实测（旧模型） | 100 张同分布 NIR：MobileNetV2 top-1 0.711 / EER 0.386；buffalo_s top-1 1.000 / EER 0.145 |
+| FaceID 阈值标定（旧模型） | 200 张 NIR：genuine 均值 0.814 / p50 0.817；impostor 均值 0.757 / p50 0.793；EER **0.427 @ 0.806**；阈值 0.4 时 FDIR 代理 **98.9%**，会把所有人都判为已知；新模型需重建库并重新标定 |
+| FaceID 年龄分段 | `0-2 / 3-9 / 10-19 / 20-29 / 30-39 / 40-49 / 50-59 / 60+`；边界 2.9→0-2、3.0→3-9、59.9→50-59、60→60+，测试通过 |
+| 多人标签布局 | 3 人图三块标签两两重叠面积为 0、不越界、不遮挡其他人脸框；上方会压框时自动转下方；21 人极端场景矩形仍有效；`test_faceid_infer.py` 新增 3 个用例，全部通过 |
+| ONNX 导出 | opset 9、batch 1、15.99MB，与 PyTorch 最大误差 2.15e-06 |
 | ONNX 算子核对 | 仅 Add/Clip/Concat/Conv/Flatten/Gemm/GlobalAveragePool/Upsample |
 | 双后端推理 | PyTorch 与 ONNX 输出一致 |
 | 零注意力审计 | 无 Attention / LayerNorm / Transformer / CBAM 等 |
@@ -264,19 +281,19 @@ foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
 
 ## 九、注意事项与遗留事项
 
-1. **正式训练尚未开始**：当前 `best_model.pt` 来自冒烟测试（随机初始化，score≈0.43），指标无实际意义；开始正式训练前可删除 `output/mobilenetv2_edge/*.pt`。
+1. **正式训练已完成**：`output/mobilenetv2_edge/best_model.pt` 为 step 24,999（25,000 步完整训练），val score 0.8512；旧一轮 17,216 步模型完整保留在 `output/mobilenetv2_edge_baseline/`，仅用于对比，不要与当前模型混用。
 2. **旧结构 checkpoint 不兼容**：7×7 GDConv 版本的冒烟权重已归档到 `output/mobilenetv2_edge/_legacy_gdconv/`，不能用于新结构。
 3. **未写 TensorBoard**：目前仅文本日志 + `training.log`；如需曲线需补充 `SummaryWriter`。
 4. **`--device cpu` 未适配**：AMP 设备固定为 `cuda`，该参数仅供调试。
 5. **调度器续训**：checkpoint 中的 `num_steps` 会覆盖当前配置的总步数；若改变 `total_step` 续训，请先删除调度器状态或调整配置。
 6. **缓存不检测同目录内容变化**：同一数据根目录下增删图片不会触发重建，需手动删除 `output/dataset_cache/*.pkl`；`rec_max_images_per_id` 在 dataset 层从完整索引中抽样，修改它**不需要**重建缓存。
-7. **识别数据单进程加载**：完整 MS1M 索引约 575 万条路径，Windows 下不能 spawn；按身份抽样后训练样本 82.6 万，当前 batch 96，整步实测约 1 秒（含识别数据读取）。
-8. **验证内存占用**：验证图预加载常驻约 431MB；训练期验证约 59~93 秒，最终 test 约 101 秒。
-9. **checkpoint 体积**：包含模型、分类头、优化器与调度器状态，实测约 190MB。
+7. **识别数据单进程加载**：完整 MS1M 索引约 575 万条路径，Windows 下不能 spawn；按身份抽样后训练样本 82.6 万，当前识别 batch 80，整步实测约 0.7~1.2 秒（含识别数据读取）。
+8. **验证内存占用**：验证图预加载常驻约 431MB；训练期验证约 60~120 秒，最终 test 约 145 秒。
+9. **checkpoint 体积**：包含模型、8.5 万类识别分类头、优化器与调度器状态，实测约 540MB（`565,540,027` 字节）。
 10. **opset 9 的 Upsample**：PyTorch 会提示 opset 11 前插值行为差异的通用警告；本模型为整数倍 nearest，实测数值一致，但需确认目标工具链接受 opset 9 `Upsample`。
 11. **原版 SwinFace 路径**：`train.py` / `pretrain.py` / `swin_t` 未删除，但依赖 `timm`，当前环境未安装；`model.py` 已改为按需延迟导入。
 12. **性别标签映射**：UTK-Face 文件名 gender `0`=Male、`1`=Female；Adience 的 `m→0 / f→1` 已统一到该约定，推理脚本按此映射。
-13. **8GB 显存红线**：总 batch 超过约 160 会触发系统内存回退（总 batch 320 时 forward 峰值 13.7GB、约 24 秒/步）；当前总 batch 140、峰值约 7GB、约 1 秒/步。修改任一 batch 后需重算 `total_step` 并核对启动日志。
+13. **8GB 显存红线**：总 batch 超过约 160 会触发系统内存回退（总 batch 320 时 forward 峰值 13.7GB、约 24 秒/步）；当前总 batch 140、峰值约 7GB、约 0.7~1.2 秒/步。修改任一 batch 后需重算 `total_step` 并核对启动日志。
 14. **最后一步验证**：`step == total_step - 1` 会触发完整验证，看起来像"卡在退出"，实际约 1~2 分钟；已增加"训练循环结束，准备保存最终 checkpoint"日志用于区分，`--max-steps 1/2` 均验证 exit code 0。
 15. **Adience 脏数据**：19,370 条中剔除性别未知 1,878、年龄无效 748（两者重叠 708），保留 17,452 条；年龄区间取中点，`(60,100)` 的中点 80 仍属粗标签噪声。
 16. **AffectNet 类别映射**：8 类顺序已用逐类拼图核对，Contempt（索引 7）丢弃；映射后所有标签落在 RAF 的 `0~6`。
@@ -284,8 +301,14 @@ foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
 18. **RandAugment 强度**：torchvision 默认 31 分箱，已将 `num_magnitude_bins` 显式设为 11，`magnitude=9` 对应 0~10 语义下的 90% 强度，与配置注释一致。
 19. **日志口径**：训练日志输出窗口平均损失、当前/目标遍数、backbone/head 学习率、步速与 ETA；验证日志单行输出关键指标并标注 `val`；`--eval-only` 标注"最终测试集"。
 20. **缓存版本**：MS1M 索引版本升到 2、UTK 划分版本升到 2；旧的 `ms1m_cache.pkl` / `utk_cache.pkl` 会自动重建（首次启动会重新扫描 MS1M，耗时较长）。
-21. **FaceID 推理与建库**：`faceid_infer.py` 使用 insightface `buffalo_s` 检测+5 点对齐，再用 `faceid_db/edge_onnx.py` 跑 MobileNetV2 ONNX；支持 1:N、可视化、CSV、metrics.json、contact sheet。默认阈值 0.80 需按实际数据标定；`--fallback-whole` 用于已裁剪人脸。
-22. **NIR 域偏移**：当前模型只在 RGB 数据上训练。100 张车内 NIR 实测 top-1 0.711 / EER 0.386，明显弱于 buffalo_s 的 top-1 1.000 / EER 0.145；接入车载 NIR 前需要 NIR 微调/域适应，并重新标定阈值与重建人脸库。
+21. **FaceID 推理与建库**：`faceid_infer.py` 使用 insightface `buffalo_s` 检测+5 点对齐，再用 `faceid_db/edge_onnx.py` 跑 MobileNetV2 ONNX；支持 1:N、可视化、CSV（新增 `age_range` 列）、metrics.json、contact sheet。模型年龄输出仍是回归值，标注默认显示年龄段（`--age-range` 开启，不显示连续值），`--no-age-range` 时只显示回归值；表情只显示 top1。默认阈值 0.80 是**旧模型 embedding 分布**下的实测 EER 点（EER 0.427 @ 0.806），仅适合闭环演示；人脸库已用新模型重建，但阈值仍需在新 embedding 分布上重新标定；`--fallback-whole` 用于已裁剪人脸。
+22. **NIR 域偏移**：旧模型只在 RGB 数据上训练。100 张车内 NIR 实测 top-1 0.711 / EER 0.386，明显弱于 buffalo_s 的 top-1 1.000 / EER 0.145；200 张标定中阈值 0.4 时 FDIR 代理 98.9%，说明**降低阈值不能解决域偏移**，只会让未知脸全部被接受。接入车载 NIR 前需要 NIR 微调/域适应，并重新标定阈值与重建人脸库。
+23. **FaceID 年龄分段**：默认 `0-2 / 3-9 / 10-19 / 20-29 / 30-39 / 40-49 / 50-59 / 60+`，采用半开区间 `[low, high)`（2.9→0-2、3.0→3-9）。依据是 test 集 age MAE 约 6.0 岁、val 约 5.9 岁：成人段宽小于 10 岁没有区分意义，儿童单独细分便于车载 OMS 使用；分段表集中在 `faceid_infer.py` 的 `AGE_BINS`，修改后无需重建模型。
+24. **运行解释器**：Windows 的 `py` 启动器指向系统 Python 3.12（无 insightface），即使已激活 conda 环境也可能报 `ModuleNotFoundError`；请用 `python` 或 `C:\Users\admin\miniforge3\envs\insightface\python.exe`。
+25. **多人标签布局**：原 `draw_face` 逐脸独立放置标签且字号固定 1.1，块宽可达 496px，多人场景必然互相压盖。现改为 `draw_faces` 汇总全部人脸后，按中心 x 均分列宽，标签块限制在本列内并自适应字号（1.1→最低 0.35）；优先放框上方，若压到其它人脸框则按重叠面积改放框下方；人脸数极多导致列宽退化时矩形夹取到图像范围内。`draw_face` 仍可单独调用（`x_limits` / `avoid_boxes` 均为可选参数）。
+26. **表情采样与评估口径**：训练时 RAF:AffectNet = 50:50（按数据集总权重归一）。验证/测试**不抽样**；`expr_acc1` 为两个数据集各自 acc1 的等权平均（RAF/AffectNet 各占 50%），不是样本加权。原因是 val 为 RAF 1,225 / AffectNet 698、test 为 RAF 3,068 / AffectNet 2,799，样本加权会让选型偏向 RAF；日志同时保留 `expr_acc1_weighted` 和分数据集 `raf` / `aff`，便于核对。
+27. **训练损失权重 ≠ 选型权重**：训练反传用识别 1.0 / 年龄 0.05 / 性别 1.0 / 表情 2.0；`score_weights=(0.40,0.20,0.20,0.20)` 只用于 val 选 checkpoint，不反传。年龄 0.05 是因为 LDSLoss 单位为「年²」、raw loss 天然在几十到几百，需压低到与其他任务同量级；它不是「年龄只占 5% 重要性」，年龄的 20% 体现在选型分数里。
+28. **新模型部署迁移**：`output/mobilenetv2_edge/faceid.onnx` 是新模型导出；`faceid_db/faceid_edge.db` 已用该 ONNX 重建（120 条向量，与旧库逐条不同）；旧阈值 0.80 不能直接沿用，需在新 embedding 分布上重新标定 genuine/impostor 阈值。
 
 ---
 
@@ -293,4 +316,4 @@ foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
 
 - 分支：`feature/edge-mobilenetv2-4task`
 - 未合并到 `main`，未推送远端
-- 主要提交：设计文档 → 14 个实施任务 → 两轮独立代码审查修复 → OVM 算子兼容 → 识别头 3×3 替换 → 审查遗留修复
+- 主要提交：设计文档 → 14 个实施任务 → 两轮独立代码审查修复 → OVM 算子兼容 → 识别头 3×3 替换 → 审查遗留修复 → 25,000 步全量重训（表情 50:50 采样 + 评估口径修正）
