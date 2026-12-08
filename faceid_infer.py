@@ -369,7 +369,7 @@ def main():
     if not onnx_path.exists():
         raise SystemExit(f"ONNX 模型不存在: {onnx_path}")
 
-    names, vectors, _meta = load_db(db_path)
+    names, vectors, _ = load_db(db_path)
     prefix_map = parse_prefix_map(args.prefix_map)
     targets = iter_images(Path(args.images))
     if args.n and args.n < len(targets):

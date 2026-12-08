@@ -234,7 +234,10 @@ def build_data(cfg, include_train=True, eval_split="val"):
     assert set(ms1m_index["test_ids"]).isdisjoint(set(ms1m_index["train_class_dirs"]))
     assert set(ms1m_index["test_ids"]).isdisjoint(set(ms1m_index["val_ids"]))
     # 一次性把评估图读入内存，避免每次评估重复读盘造成的耗时波动
-    data.pair_images, data.pair_issame = load_pair_arrays(pairs, image_size=cfg.img_size)
+    # 灰度口径必须与训练 transform 一致，否则识别指标失真
+    data.pair_images, data.pair_issame = load_pair_arrays(
+        pairs, image_size=cfg.img_size,
+        input_grayscale=getattr(cfg, "input_grayscale", False))
     data.num_train_classes = len(ms1m_index["train_class_dirs"])
     logging.info("评估图已预加载: %d 张，约 %.0f MB", data.pair_images.shape[0],
                  data.pair_images.nbytes / 1024 / 1024)

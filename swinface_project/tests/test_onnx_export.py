@@ -43,6 +43,10 @@ def main():
         input_dims = [d.dim_value for d in
                       onnx_model.graph.input[0].type.tensor_type.shape.dim]
         assert input_dims == [1, 3, 112, 112], input_dims
+
+        # 灰度开关必须写进 ONNX 元数据，建库/推理据此自动对齐训练口径
+        metadata = {entry.key: entry.value for entry in onnx_model.metadata_props}
+        assert metadata["input_grayscale"] == ("1" if cfg.input_grayscale else "0")
         output_shapes = {}
         for output in onnx_model.graph.output:
             output_shapes[output.name] = [d.dim_value for d in

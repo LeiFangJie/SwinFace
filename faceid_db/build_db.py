@@ -91,7 +91,7 @@ def main() -> int:
     conn.execute("INSERT OR REPLACE INTO meta VALUES ('dim', '512')")
     conn.execute("INSERT OR REPLACE INTO meta VALUES ('align', 'arcface112')")
     conn.execute("INSERT OR REPLACE INTO meta VALUES ('backend', 'onnx')")
-    print(f"建库模型: {onnx_path}")
+    print(f"建库模型: {onnx_path}（input_grayscale={edge.input_grayscale}）")
 
     start = time.time()
     stat = {}

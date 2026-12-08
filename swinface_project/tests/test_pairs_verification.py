@@ -40,13 +40,17 @@ def main():
                  (os.path.join(root, "b1.jpg"), os.path.join(root, "b2.jpg"), True),
                  (os.path.join(root, "a1.jpg"), os.path.join(root, "b1.jpg"), False),
                  (os.path.join(root, "a2.jpg"), os.path.join(root, "b2.jpg"), False)] * 10
-        result = test_pairs(StubModel().eval(), pairs, batch_size=8, device="cpu")
+        # 本测试只验证 1:1 比对流程；桩模型用平均颜色当特征，
+        # 灰度化会把红/蓝压成同一方向的常量向量，故此处显式走 RGB。
+        # 灰度口径由 test_edge_grayscale_input.py 覆盖。
+        result = test_pairs(StubModel().eval(), pairs, batch_size=8, device="cpu",
+                            input_grayscale=False)
         assert set(result.keys()) == {"acc", "acc_std", "xnorm", "tar_far_1e-3"}
         assert 0.0 <= result["acc"] <= 1.0
         assert result["acc"] > 0.9, result
 
         # 预加载图片后再次评估，结果必须一致
-        images, issame = load_pair_arrays(pairs)
+        images, issame = load_pair_arrays(pairs, input_grayscale=False)
         assert images.dtype.name == "uint8" and images.shape[0] == len(pairs) * 2
         cached = test_pairs_from_array(StubModel().eval(), images, issame,
                                        batch_size=8, device="cpu")

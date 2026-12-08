@@ -427,10 +427,16 @@ def _extract_embedding(output):
     return output
 
 
-def load_pair_arrays(pairs, image_size=112, io_workers=8):
+def load_pair_arrays(pairs, image_size=112, io_workers=8, input_grayscale=False):
     """一次性把验证对图片读入内存（uint8），避免每次评估重复读盘
 
     损坏或缺失的图片会使对应验证对被丢弃，保证不影响训练启动。
+
+    参数:
+        input_grayscale: 与训练配置 config.input_grayscale 保持一致。
+            True 时先 convert("L") 再复制成 3 通道（ITU-R 601-2 亮度），
+            与训练侧 transforms.Grayscale(3) 完全同一口径；
+            False 时保留原来的 RGB 读取行为。
 
     返回:
         images: (2 * 有效对数, 3, image_size, image_size) uint8
@@ -438,7 +444,13 @@ def load_pair_arrays(pairs, image_size=112, io_workers=8):
     """
     def load_image(path):
         try:
-            image = Image.open(path).convert("RGB").resize((image_size, image_size))
+            image = Image.open(path)
+            if input_grayscale:
+                # 灰度口径：与训练侧 transforms.Grayscale(3) 一致（PIL convert("L")）
+                image = image.convert("L").convert("RGB")
+            else:
+                image = image.convert("RGB")
+            image = image.resize((image_size, image_size))
             return np.asarray(image, dtype=np.uint8).transpose(2, 0, 1)
         except Exception:
             return None
@@ -503,9 +515,10 @@ def test_pairs_from_array(model, images, issame, batch_size=128, device="cuda"):
 
 
 def test_pairs(model, pairs, batch_size=128, device="cuda", image_size=112,
-               io_workers=8):
+               io_workers=8, input_grayscale=False):
     """基于图像路径对的人脸 1:1 验证（内部一次性读图）"""
     images, issame = load_pair_arrays(pairs, image_size=image_size,
-                                      io_workers=io_workers)
+                                      io_workers=io_workers,
+                                      input_grayscale=input_grayscale)
     return test_pairs_from_array(model, images, issame,
                                  batch_size=batch_size, device=device)

@@ -147,7 +147,7 @@
 - 默认：`opset=9`、固定 `batch=1`、TorchScript 导出器（`dynamo=False`，不依赖 onnxscript）；
 - 输入 `input [1,3,112,112]`；输出 `embedding [1,512]`、`age [1,1]`、`gender [1,2]`、`expression [1,7]`；
 - 文件路径 `output/mobilenetv2_edge/faceid.onnx`，大小 **15.99MB**，与 PyTorch 最大误差 **≈2.15e-06**；
-- 预处理：`RGB, 112×112, (x/255 - 0.5)/0.5`，NCHW float32。
+- 预处理：`(x/255 - 0.5)/0.5`，NCHW float32；`config.input_grayscale=True` 时先转灰度再复制 3 通道，开关写入 ONNX 元数据供建库/推理自动读取。
 
 ### 5.2 导出时的图变换
 | 原始来源 | 处理 |
@@ -316,4 +316,40 @@ foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
 
 - 分支：`feature/edge-mobilenetv2-4task`
 - 未合并到 `main`，未推送远端
-- 主要提交：设计文档 → 14 个实施任务 → 两轮独立代码审查修复 → OVM 算子兼容 → 识别头 3×3 替换 → 审查遗留修复 → 25,000 步全量重训（表情 50:50 采样 + 评估口径修正）
+- 主要提交：设计文档 → 14 个实施任务 → 两轮独立代码审查修复 → OVM 算子兼容 → 识别头 3×3 替换 → 审查遗留修复 → 25,000 步全量重训（表情 50:50 采样 + 评估口径修正）→ 灰度输入开关
+
+---
+
+## 十一、灰度输入开关（2026-12-08）
+
+### 任务目标
+
+用 RGB 转灰度近似车载红外（NIR）灰度图，并保证训练、验证、1:1 评估、ONNX 导出、建库/推理整条链路使用同一灰度口径；由 `config.input_grayscale` 一个开关控制是否启用。
+
+### 实现
+
+| 环节 | 文件 | 行为 |
+|---|---|---|
+| 训练/验证 transform | `swinface_project/analysis/__init__.py` | `_maybe_gray` 在四条 transform 首位插入 `Grayscale(3)`（PIL `convert("L")`，ITU-R 601-2） |
+| 1:1 评估读图 | `swinface_project/eval/verification.py` | `load_pair_arrays(..., input_grayscale=False)`，开启时 `convert("L").convert("RGB")` |
+| 训练装载 | `swinface_project/train_edge.py` | `build_data` 把 `cfg.input_grayscale` 传入 `load_pair_arrays` |
+| 导出 | `swinface_project/export_onnx.py` | `set_preprocess_metadata` 把开关写入 ONNX `metadata_props["input_grayscale"]` |
+| 部署推理 | `faceid_db/edge_onnx.py` | `EdgeOnnxRecognizer` 从 ONNX 元数据读取；旧模型缺省按 RGB |
+| 开关 | `swinface_project/configs/config_mobilenetv2.py` | `config.input_grayscale = True` |
+
+模型结构、ONNX 输入形状 `[1,3,112,112]`、OVM 算子表均不变；灰度通过复制 3 通道实现。
+
+### 验证结果
+
+| 测试 | 结果 |
+|---|---|
+| `tests/test_edge_grayscale_input.py` | PASS（四条 transform、dataset 链路、`load_pair_arrays`、ONNX blob、PIL/cv2 亮度最大差 1） |
+| `tests/test_pairs_verification.py` | PASS |
+| `tests/test_onnx_export.py` | PASS（ONNX 元数据 `input_grayscale=1`，opset 9 / batch 1，数值误差 3.19e-16） |
+
+### 注意事项
+
+1. 开启灰度后必须用同一开关重新训练、重新导出 ONNX、重建 `faceid_db` 向量库并重新标定阈值；不同口径的向量空间不可混用。
+2. 旧 ONNX 没有 `input_grayscale` 元数据，部署侧按 RGB 处理（保持旧行为）。
+3. 训练侧用 PIL `convert("L")`，部署侧用 `cv2.COLOR_BGR2GRAY`，系数相同，逐像素最大差 1。
+4. 已删除此前的预处理契约文件、checkpoint 口径校验、库/模型一致性检查与 `--grayscale` 参数，避免过度防御。

@@ -240,6 +240,13 @@ def compare_with_onnxruntime(model, cfg, output_path, batch_size, dynamic_batch)
     return max_abs_diff
 
 
+def set_preprocess_metadata(onnx_model, cfg):
+    """把灰度开关写进 ONNX 元数据，部署侧读取后自动对齐训练口径"""
+    entry = onnx_model.metadata_props.add()
+    entry.key = "input_grayscale"
+    entry.value = "1" if getattr(cfg, "input_grayscale", False) else "0"
+
+
 def export_edge_onnx(cfg, weight_path, output_path, opset=9, dynamic_batch=False,
                      batch_size=1, device="cpu"):
     """导出 4 任务单 ONNX 并用 onnxruntime 校验数值一致性
@@ -253,6 +260,7 @@ def export_edge_onnx(cfg, weight_path, output_path, opset=9, dynamic_batch=False
 
     onnx_model = onnx.load(output_path)
     onnx_model = simplify_onnx_graph(onnx_model)
+    set_preprocess_metadata(onnx_model, cfg)
     onnx.save(onnx_model, output_path)
     onnx.checker.check_model(onnx_model)
     # OVM 校验仅针对 opset9 导出；opset11+ 会使用 Resize 等通用算子
@@ -264,11 +272,13 @@ def export_edge_onnx(cfg, weight_path, output_path, opset=9, dynamic_batch=False
 
     num_params = sum(p.numel() for p in model.parameters())
     file_size_mb = os.path.getsize(output_path) / 1024 / 1024
+    input_grayscale = bool(getattr(cfg, "input_grayscale", False))
     print(f"参数总量: {num_params / 1e6:.2f}M，ONNX 大小: {file_size_mb:.2f}MB，"
           f"opset: {opset}，batch: {'dynamic' if dynamic_batch else batch_size}，"
-          f"最大绝对误差: {max_abs_diff:.2e}")
+          f"最大绝对误差: {max_abs_diff:.2e}，input_grayscale={input_grayscale}")
     return {
         "onnx_path": output_path,
+        "input_grayscale": input_grayscale,
         "max_abs_diff": max_abs_diff,
         "num_params": num_params,
         "file_size_mb": file_size_mb,

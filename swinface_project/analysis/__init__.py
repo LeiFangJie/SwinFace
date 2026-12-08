@@ -21,6 +21,20 @@ from .samplers import SubsetRandomSampler
 from dataset import MXFaceDataset, MS1MImageFolderDataset
 
 
+def _maybe_gray(operations, config):
+    """按 config.input_grayscale 在预处理最前面插入灰度化
+
+    Grayscale(num_output_channels=3) 走 PIL 的 convert("L")（ITU-R 601-2
+    亮度公式 0.299R + 0.587G + 0.114B），随后复制成 3 通道，模型输入形状
+    仍是 [N, 3, H, W]，ONNX/OVM 与部署侧不需要改结构。
+    必须放在列表首位：让亮度/对比度增强直接作用在灰度图上，否则
+    saturation、hue 这类操作的结果会被后续灰度化丢弃。
+    """
+    if getattr(config, "input_grayscale", False):
+        operations.insert(0, transforms.Grayscale(num_output_channels=3))
+    return operations
+
+
 def build_train_transform(config):
     """构建训练期数据增强（基于 torchvision，无 timm 依赖）"""
     image_size = getattr(config, "img_size", 112)
@@ -48,7 +62,7 @@ def build_train_transform(config):
     erase_prob = getattr(config, "AUG_REPROB", 0.0)
     if erase_prob and erase_prob > 0:
         operations.append(transforms.RandomErasing(p=erase_prob, value=0))
-    return transforms.Compose(operations)
+    return transforms.Compose(_maybe_gray(operations, config))
 
 
 def build_expression_transform(config, affine_degrees=0.0):
@@ -87,7 +101,7 @@ def build_expression_transform(config, affine_degrees=0.0):
     erase_prob = getattr(config, "AUG_REPROB", 0.0)
     if erase_prob and erase_prob > 0:
         operations.append(transforms.RandomErasing(p=erase_prob, value=0))
-    return transforms.Compose(operations)
+    return transforms.Compose(_maybe_gray(operations, config))
 
 
 def _resolve_num_workers(config, key, default=0):
@@ -108,17 +122,18 @@ def build_recognition_transform(config):
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
     ])
-    return transforms.Compose(operations)
+    return transforms.Compose(_maybe_gray(operations, config))
 
 
 def build_val_transform(config):
-    """构建验证期预处理（仅缩放与标准化）"""
+    """构建验证期预处理（仅缩放与标准化；input_grayscale 时先转灰度）"""
     image_size = getattr(config, "img_size", 112)
-    return transforms.Compose([
+    operations = [
         transforms.Resize([image_size, image_size]),
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
-    ])
+    ]
+    return transforms.Compose(_maybe_gray(operations, config))
 
 
 

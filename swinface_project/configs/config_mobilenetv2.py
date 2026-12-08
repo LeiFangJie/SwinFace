@@ -54,6 +54,10 @@ config.pretrained = True
 
 # 图片统一缩放到的边长（像素）
 config.img_size = 112
+# 是否把输入转成灰度（3 通道复制）：训练/验证/测试/1:1 评估/推理必须一致
+# 开启后模型结构、ONNX 形状（[1,3,112,112]）与 OVM 算子表均不变，
+# 但 faceid_db 向量库必须重建、阈值必须重新标定
+config.input_grayscale = True
 # 每个身份最多保留的图片数；保留全部 84,742 个身份，只减少每身份样本
 config.rec_max_images_per_id = 10
 # 识别任务的每步图片数；配合每身份 10 张，识别集走完一遍约 10,331 步
