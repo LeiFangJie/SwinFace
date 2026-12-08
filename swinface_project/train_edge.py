@@ -229,7 +229,7 @@ def build_data(cfg, include_train=True, eval_split="val"):
         test_num_pairs=getattr(cfg, "test_num_pairs", 6000))
     pair_source = ms1m_index["test_pairs"] if eval_split == "test" else ms1m_index["pairs"]
     pairs = [(os.path.join(cfg.rec, a), os.path.join(cfg.rec, b), same)
-             for a, b, same in ms1m_index["pairs"]]
+             for a, b, same in pair_source]
     assert set(ms1m_index["val_ids"]).isdisjoint(set(ms1m_index["train_class_dirs"]))
     assert set(ms1m_index["test_ids"]).isdisjoint(set(ms1m_index["train_class_dirs"]))
     assert set(ms1m_index["test_ids"]).isdisjoint(set(ms1m_index["val_ids"]))
