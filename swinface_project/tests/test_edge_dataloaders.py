@@ -113,6 +113,49 @@ def main():
         raf_fraction = sum(index < 100 for index in indices) / len(indices)
         assert 0.42 <= raf_fraction <= 0.58, raf_fraction
         assert _build_expression_sampler([raf_ds, aff_ds], edict()) is None
+
+        # RGB 默认路径下不应出现 Grayscale 算子
+        assert "Grayscale" not in rec_ops, rec_ops
+        assert "Grayscale" not in utk_ops, utk_ops
+
+        # 默认未开启 filter_underage 时，应保留 < 18 岁样本
+        unfiltered_ages = [
+            float(age)
+            for split_name in ("val", "test")
+            for _, ages, _ in get_edge_val_dataloader("age_gender", cfg, split=split_name)
+            for age in ages.view(-1)
+        ]
+        assert any(age < 18 for age in unfiltered_ages), unfiltered_ages
+
+        # 开启 filter_underage=True 后，train / val / test 必须全部 >= 18 岁
+        cfg_adult = edict(dict(cfg))
+        cfg_adult.filter_underage = True
+        cfg_adult.min_age = 18
+        train_adult_ages = [
+            float(age)
+            for _, ages, _ in get_edge_train_dataloader("age_gender", cfg_adult)
+            for age in ages.view(-1)
+        ]
+        assert len(train_adult_ages) > 0 and all(age >= 18 for age in train_adult_ages), train_adult_ages
+        for split_name in ("val", "test"):
+            split_ages = [
+                float(age)
+                for _, ages, _ in get_edge_val_dataloader("age_gender", cfg_adult, split=split_name)
+                for age in ages.view(-1)
+            ]
+            assert len(split_ages) > 0 and all(age >= 18 for age in split_ages), (split_name, split_ages)
+
+        # 关闭 filter_underage=False 后，应恢复包含 < 18 岁样本
+        cfg_all = edict(dict(cfg))
+        cfg_all.filter_underage = False
+        cfg_all.min_age = 18
+        reopened_ages = [
+            float(age)
+            for split_name in ("val", "test")
+            for _, ages, _ in get_edge_val_dataloader("age_gender", cfg_all, split=split_name)
+            for age in ages.view(-1)
+        ]
+        assert any(age < 18 for age in reopened_ages), reopened_ages
     finally:
         shutil.rmtree(root, ignore_errors=True)
     print("PASS")

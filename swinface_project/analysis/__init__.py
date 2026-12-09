@@ -265,20 +265,24 @@ def _build_edge_age_gender_datasets(config, split, transform):
         UTK 使用按 (gender, age_bin) 的分层三方划分；
         Adience 使用 5 折中的 3 折训练、1 折验证、1 折测试。
     """
+    filter_underage = getattr(config, "filter_underage", False)
+    min_age = getattr(config, "min_age", 18) if filter_underage else None
     datasets = [UTKFaceAlignedDataset(
         root_dir=config.utk_data, split=split,
         val_ratio=getattr(config, "utk_val_ratio", 0.1),
         test_ratio=getattr(config, "utk_test_ratio", 0.1),
         seed=config.seed,
         cache_path=os.path.join(config.cache_dir, "utk_cache.pkl"),
-        transform=transform)]
+        transform=transform,
+        min_age=min_age)]
     adience_dir = getattr(config, "adience_dir", None)
     if adience_dir:
         datasets.append(AdienceDataset(
             adience_dir, split=split,
             val_fold=getattr(config, "adience_val_fold", 3),
             test_fold=getattr(config, "adience_test_fold", 4),
-            transform=transform))
+            transform=transform,
+            min_age=min_age))
     return datasets
 
 
