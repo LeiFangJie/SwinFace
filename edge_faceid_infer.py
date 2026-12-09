@@ -1,4 +1,4 @@
-"""FaceID 推理：整图检测 → 112 对齐 → MobileNetV2 ONNX 4 任务 → 1:N → 可视化
+"""FaceID 推理：整图检测 → 112 对齐 → 边缘 ONNX 4 任务 → 1:N → 可视化
 
 输入整张图（或单张已裁剪人脸），输出：
     outputs/annotated/*.jpg   每个输入图的人脸框 + 识别/属性标注
@@ -7,9 +7,9 @@
     outputs/contact_sheet.jpg 可选总览图（--sheet）
 
 用法：
-    python faceid_infer.py --images "D:\\某文件夹"
-    python faceid_infer.py --images car.jpg --out outputs
-    python faceid_infer.py --images test.jpg --fallback-whole
+    python edge_faceid_infer.py --images "D:\\某文件夹"
+    python edge_faceid_infer.py --images car.jpg --out outputs
+    python edge_faceid_infer.py --images test.jpg --fallback-whole
 """
 
 import argparse
@@ -24,7 +24,7 @@ import cv2
 import numpy as np
 from insightface.app import FaceAnalysis
 
-from faceid_db.edge_onnx import EXPRESSION_NAMES, EdgeOnnxRecognizer
+from edge_faceid_db.edge_onnx import EdgeOnnxRecognizer
 
 EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 GREEN = (0, 200, 0)
@@ -35,26 +35,19 @@ LABEL_GAP = 8          # 标签块与分列边界之间的留白（像素）
 LABEL_MAX_SCALE = 1.1  # 标签文字最大字号
 LABEL_MIN_SCALE = 0.35  # 标签文字最小字号，再小就不可读
 REPO_ROOT = Path(__file__).resolve().parent
-DEFAULT_DB = REPO_ROOT / "faceid_db" / "faceid_edge.db"
+DEFAULT_DB = REPO_ROOT / "edge_faceid_db" / "edge_faceid.db"
+# 与 configs/edge_mobilenetv2.py 的 cfg.output 保持一致；换主干后用 --onnx 覆盖
 DEFAULT_ONNX = (REPO_ROOT / "swinface_project" / "output" /
                 "mobilenetv2_edge" / "faceid.onnx")
 
-# 年龄展示：在回归精确值后面附加 ±5 岁误差。
-# 实测 UTK 测试集整体 MAE 约 5.6 岁，这里只表示大致误差量级。
-AGE_DISPLAY_TOLERANCE = 5
-# 10 岁以下只显示精确值，不附加 ±5
-AGE_TOLERANCE_MIN_AGE = 10.0
 
-
-def format_age_range(age):
-    """把回归年龄显示为「精确值±5」；10 岁以下只显示精确值，NaN 返回 '-'"""
-    value = float(age)
-    if not math.isfinite(value):
+def format_age_group(age_group, age_prob=None):
+    """格式化年龄段标签（young / older）及置信度"""
+    if not age_group or age_group == "-":
         return "-"
-    text = f"{value:.1f}"
-    if float(text) < AGE_TOLERANCE_MIN_AGE:
-        return text
-    return f"{text}±{AGE_DISPLAY_TOLERANCE}"
+    if age_prob is not None and math.isfinite(float(age_prob)):
+        return f"{age_group} ({float(age_prob):.2f})"
+    return str(age_group)
 
 
 def parse_args():
@@ -77,10 +70,8 @@ def parse_args():
     parser.add_argument("--det-model", default="buffalo_s")
     parser.add_argument("--det-size", type=int, default=640)
     parser.add_argument("--min-score", type=float, default=0.5)
-    parser.add_argument("--age-range", action=argparse.BooleanOptionalAction,
-                        default=True,
-                        help="年龄显示为「精确值±5」，10 岁以下只显示精确值；"
-                             "--no-age-range 全部只显示精确值")
+    parser.add_argument("--age-older-threshold", type=float, default=None,
+                        help="判定为 older(中老年) 的概率阈值，默认读取 ONNX 元数据(0.55)")
     return parser.parse_args()
 
 
@@ -248,9 +239,9 @@ def load_db(db_path: Path):
     if not rows:
         raise SystemExit(f"库里没有向量: {db_path}")
     model_name = meta.get("model", "")
-    if "edge_mobilenetv2" not in model_name:
-        raise SystemExit(f"数据库 model={model_name}，不是 MobileNetV2 建的；"
-                         f"请先运行 faceid_db/build_db.py")
+    if not model_name.startswith("edge_"):
+        raise SystemExit(f"数据库 model={model_name}，不是边缘端模型建的；"
+                         f"请先运行 edge_faceid_db/edge_build_db.py")
     names = [row[0] for row in rows]
     vectors = np.stack([np.frombuffer(row[1], np.float32) for row in rows])
     vectors = vectors / np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
@@ -267,11 +258,10 @@ def parse_prefix_map(text):
     return mapping
 
 
-def face_lines(identity, score, known, age, sex, sex_prob,
-               expression, expression_prob, age_range=None):
+def face_lines(identity, score, known, age_group, sex, sex_prob,
+               expression, expression_prob, age_prob=None):
     color = GREEN if known else ORANGE
-    # 开启时显示「精确值±5」（10 岁以下只显示精确值），关闭时一律只显示精确值
-    age_text = age_range if age_range is not None else f"{age:.1f}"
+    age_text = format_age_group(age_group, age_prob)
     lines = [
         (f"rec: {identity} {score:.3f}", color),
         (f"age: {age_text}  sex: {sex} ({sex_prob:.2f})", GRAY),
@@ -369,7 +359,7 @@ def main():
     app = FaceAnalysis(name=args.det_model, allowed_modules=["detection"],
                        providers=["CPUExecutionProvider"])
     app.prepare(ctx_id=-1, det_size=(args.det_size, args.det_size))
-    edge = EdgeOnnxRecognizer(onnx_path)
+    edge = EdgeOnnxRecognizer(onnx_path, age_older_threshold=args.age_older_threshold)
 
     out_dir = Path(args.out)
     annotated_dir = out_dir / "annotated"
@@ -404,7 +394,7 @@ def main():
 
         record = {"file": path.name, "img": image, "face": None, "det": 0.0,
                   "identity": "unknown", "best_name": "-", "score": 0.0,
-                  "status": "no_face", "sex": "-", "age": "-", "age_range": "-",
+                  "status": "no_face", "sex": "-", "age_group": "-", "age_prob": "-",
                   "expression": "-", "expr_conf": None, "truth": truth or "-",
                   "genuine": None, "impostor": None, "face_count": len(face_items)}
 
@@ -421,8 +411,8 @@ def main():
                 best = names[int(sims.argmax())]
                 score = float(sims.max())
                 known = score >= args.threshold
-                age_range = (format_age_range(result["age"])
-                             if args.age_range else None)
+                age_group = result["age_group"]
+                age_prob = result["age_prob"]
 
                 if primary is None:
                     same = np.array([name == truth for name in names]) if truth else None
@@ -432,12 +422,13 @@ def main():
                     primary = {"box": box, "det": det_score, "best": best,
                                "score": score, "known": known, "result": result,
                                "genuine": genuine, "impostor": impostor,
-                               "keypoints": keypoints, "age_range": age_range}
+                               "keypoints": keypoints, "age_group": age_group,
+                               "age_prob": age_prob}
 
                 lines = face_lines(best if known else "unknown", score, known,
-                                   result["age"], result["gender"],
+                                   age_group, result["gender"],
                                    result["gender_prob"], result["expression"],
-                                   result["expression_prob"], age_range=age_range)
+                                   result["expression_prob"], age_prob=age_prob)
                 det_text = ("det: fallback" if det_score <= 0.0
                             else f"det: face {det_score:.3f}")
                 lines.insert(0, (det_text, GRAY if index else
@@ -459,13 +450,12 @@ def main():
                     best_name=primary["best"], score=primary["score"],
                     status="known" if primary["known"] else "unknown",
                     sex=primary["result"]["gender"],
-                    age=f"{primary['result']['age']:.1f}",
-                    age_range=primary["age_range"] or "-",
+                    age_group=primary["age_group"],
+                    age_prob=f"{primary['age_prob']:.4f}",
                     expression=primary["result"]["expression"],
                     expr_conf=primary["result"]["expression_prob"],
                     genuine=primary["genuine"], impostor=primary["impostor"])
-                age_text = (record["age"] if record["age_range"] == "-"
-                            else record["age_range"])
+                age_text = format_age_group(record["age_group"], primary["age_prob"])
                 print(f"{path.name:<36} truth={truth or '-':<8} face{len(face_items)}  "
                       f"det={record['det']:.3f}  {record['best_name']}  "
                       f"{record['score']:.3f}  {record['sex']} {age_text}  "
@@ -479,13 +469,13 @@ def main():
     with open(out_dir / "results.csv", "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
         writer.writerow(["file", "status", "identity", "best_name", "confidence",
-                         "det_score", "sex", "age", "age_range", "expression",
+                         "det_score", "sex", "age_group", "age_prob", "expression",
                          "expr_conf", "truth", "genuine_score", "impostor_score",
                          "face_count"])
         for r in records:
             writer.writerow([r["file"], r["status"], r["identity"], r["best_name"],
-                             f"{r['score']:.4f}", f"{r['det']:.4f}", r["sex"], r["age"],
-                             r["age_range"], r["expression"],
+                             f"{r['score']:.4f}", f"{r['det']:.4f}", r["sex"], r["age_group"],
+                             r["age_prob"], r["expression"],
                              "-" if r["expr_conf"] is None else f"{r['expr_conf']:.4f}",
                              r["truth"],
                              "-" if r["genuine"] is None else f"{r['genuine']:.4f}",
@@ -527,7 +517,7 @@ def main():
                         cv2.FONT_HERSHEY_SIMPLEX, 0.66, GRAY, 2, cv2.LINE_AA)
             cv2.putText(sheet, f"rec: {r['identity']} {r['score']:.3f}", (x0, y0 + 70),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.72, color, 2, cv2.LINE_AA)
-            age_text = r["age"] if r["age_range"] == "-" else r["age_range"]
+            age_text = r["age_group"]
             cv2.putText(sheet, f"age: {age_text}  sex: {r['sex']}", (x0, y0 + 112),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.66, GRAY, 2, cv2.LINE_AA)
             cv2.putText(sheet, f"expr: {r['expression']} "

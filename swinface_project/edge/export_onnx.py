@@ -1,13 +1,19 @@
 """导出单文件 4 任务 ONNX 模型并做 onnxruntime 数值校验
 
 用法:
-    python export_onnx.py --config configs/config_mobilenetv2 \
+    python edge/export_onnx.py --config configs/edge_mobilenetv2 \
         --weight output/mobilenetv2_edge/best_model.pt \
         --output output/mobilenetv2_edge/face_id.onnx
 """
 
-import argparse
 import os
+import sys
+
+_PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PROJECT_DIR not in sys.path:
+    sys.path.insert(0, _PROJECT_DIR)
+
+import argparse
 import time
 
 import numpy as np
@@ -206,7 +212,7 @@ def check_export_shape(onnx_model, cfg, batch_size, dynamic_batch):
             continue
         if actual != expected:
             raise AssertionError(f"ONNX 输入维度不符合预期: {input_dims}")
-    expected_outputs = {"embedding": (batch_size, 512), "age": (batch_size, 1),
+    expected_outputs = {"embedding": (batch_size, 512), "age": (batch_size, 2),
                         "gender": (batch_size, 2), "expression": (batch_size, 7)}
     actual_names = [output.name for output in onnx_model.graph.output]
     if actual_names != OUTPUT_NAMES:
@@ -241,10 +247,16 @@ def compare_with_onnxruntime(model, cfg, output_path, batch_size, dynamic_batch)
 
 
 def set_preprocess_metadata(onnx_model, cfg):
-    """把灰度开关写进 ONNX 元数据，部署侧读取后自动对齐训练口径"""
-    entry = onnx_model.metadata_props.add()
-    entry.key = "input_grayscale"
-    entry.value = "1" if getattr(cfg, "input_grayscale", False) else "0"
+    """把预处理口径与偏年轻年龄阈值写入 ONNX 元数据，供部署侧自动对齐"""
+    props = {
+        "input_grayscale": "1" if getattr(cfg, "input_grayscale", False) else "0",
+        "age_mode": "binary_gender_35_45",
+        "age_older_threshold": str(getattr(cfg, "age_older_threshold", 0.55)),
+    }
+    for key, value in props.items():
+        entry = onnx_model.metadata_props.add()
+        entry.key = key
+        entry.value = value
 
 
 def export_edge_onnx(cfg, weight_path, output_path, opset=9, dynamic_batch=False,

@@ -20,16 +20,16 @@ from PIL import Image
 from easydict import EasyDict as edict
 from torchvision import transforms
 
-PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 REPO_ROOT = os.path.dirname(PROJECT_DIR)
 sys.path.insert(0, PROJECT_DIR)
 sys.path.insert(0, REPO_ROOT)
 
-from analysis import (build_train_transform, build_expression_transform,  # noqa: E402
-                      build_recognition_transform, build_val_transform,
-                      get_edge_train_dataloader, GrayscaleRandAugment)
+from edge.dataloaders import (build_train_transform, build_expression_transform,  # noqa: E402
+                              build_recognition_transform, build_val_transform,
+                              get_edge_train_dataloader, GrayscaleRandAugment)
 from eval.verification import load_pair_arrays  # noqa: E402
-from faceid_db.edge_onnx import EdgeOnnxRecognizer  # noqa: E402
+from edge_faceid_db.edge_onnx import EdgeOnnxRecognizer  # noqa: E402
 
 # 三通道差异明显的测试图，RGB 转灰度后必然互相接近
 COLOR_RGB = (210, 90, 30)

@@ -1,11 +1,10 @@
-"""MobileNetV2 边缘端 4 任务 ONNX 封装
+"""边缘端 4 任务 ONNX 封装
 
-用于建库/识别脚本替换 insightface 的识别模型：
-    - 检测仍由 insightface 完成，本模块只负责 5 点对齐后的特征与属性推理；
-    - 输入 112×112、归一化到 [-1, 1]；
-    - 灰度开关从 ONNX 元数据 input_grayscale 读取，与训练配置
-      config.input_grayscale 一致；开启时先转灰度再复制 3 通道；
-    - 输出 512 维 embedding（已 L2 归一化）、年龄、性别、表情。
+用于建库/识别脚本的 4 任务推理：
+    - 检测与 5 点对齐由 insightface 完成，本模块负责 112x112 对齐裁剪图推理；
+    - 输入 112x112、归一化到 [-1, 1]；
+    - 灰度开关 input_grayscale 与年龄偏年轻阈值 age_older_threshold 从 ONNX 元数据读取；
+    - 输出 512 维 embedding（已 L2 归一化）、年龄段（young/older）、性别、表情。
 """
 
 import cv2
@@ -13,9 +12,17 @@ import numpy as np
 import onnxruntime as ort
 from insightface.utils import face_align
 
-EXPRESSION_NAMES = ["Surprise", "Fear", "Disgust", "Happiness",
-                    "Sadness", "Anger", "Neutral"]
+EXPRESSION_NAMES = [
+    "Surprise",
+    "Fear",
+    "Disgust",
+    "Happiness",
+    "Sadness",
+    "Anger",
+    "Neutral",
+]
 GENDER_NAMES = ["male", "female"]
+AGE_GROUP_NAMES = ["young", "older"]
 
 
 def softmax(logits):
@@ -27,29 +34,31 @@ def softmax(logits):
 
 
 class EdgeOnnxRecognizer:
-    """MobileNetV2 边缘端 ONNX 推理器"""
+    """边缘端 4 任务 ONNX 推理器"""
 
-    def __init__(self, onnx_path, image_size=112):
+    def __init__(self, onnx_path, image_size=112, age_older_threshold=None):
         self.session = ort.InferenceSession(
-            str(onnx_path), providers=["CPUExecutionProvider"])
+            str(onnx_path), providers=["CPUExecutionProvider"]
+        )
         self.input_name = self.session.get_inputs()[0].name
         self.image_size = image_size
-        # 灰度开关随模型走：导出时写入 ONNX 元数据，旧模型缺省按 RGB
         metadata = self.session.get_modelmeta().custom_metadata_map
         self.input_grayscale = metadata.get("input_grayscale", "0") == "1"
+        if age_older_threshold is not None:
+            self.age_older_threshold = float(age_older_threshold)
+        else:
+            self.age_older_threshold = float(
+                metadata.get("age_older_threshold", "0.55")
+            )
 
     def _align(self, image, face):
         """按 5 点关键点对齐裁剪"""
-        return face_align.norm_crop(image, landmark=face.kps,
-                                    image_size=self.image_size)
+        return face_align.norm_crop(
+            image, landmark=face.kps, image_size=self.image_size
+        )
 
     def _blob(self, crop):
-        """BGR 裁剪 → NCHW float32 [-1, 1]
-
-        input_grayscale 时用 cv2 的亮度公式转单通道再复制 3 通道，
-        系数与训练侧 PIL convert("L") 相同（0.299R+0.587G+0.114B），
-        逐像素最大差异 1（取整方式不同）。
-        """
+        """BGR 裁剪 → NCHW float32 [-1, 1]"""
         if self.input_grayscale:
             gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
             image = np.repeat(gray[:, :, None], 3, axis=2)
@@ -67,24 +76,45 @@ class EdgeOnnxRecognizer:
         """对已对齐裁剪图直接推理，返回 embedding 与属性字典"""
         outputs = self.session.run(
             ["embedding", "age", "gender", "expression"],
-            {self.input_name: self._blob(crop)})
+            {self.input_name: self._blob(crop)},
+        )
 
         embedding = np.asarray(outputs[0], dtype=np.float32).reshape(-1)
         norm = float(np.linalg.norm(embedding))
         if norm > 1e-12:
             embedding = embedding / norm
 
-        age = float(np.asarray(outputs[1]).reshape(-1)[0])
         gender_probs = softmax(outputs[2])
         gender_index = int(np.argmax(gender_probs))
+
+        age_raw = np.asarray(outputs[1], dtype=np.float32).reshape(-1)
+        if age_raw.size == 2:
+            age_probs = softmax(age_raw)
+            age_older_prob = float(age_probs[1])
+            age_group = (
+                "older" if age_older_prob >= self.age_older_threshold else "young"
+            )
+            age_prob = float(age_probs[1] if age_group == "older" else age_probs[0])
+        else:
+            # 兼容旧版 1 维连续年龄回归 ONNX
+            val = float(age_raw[0])
+            cutoff = 35.0 if gender_index == 0 else 45.0
+            age_group = "older" if val >= cutoff else "young"
+            age_older_prob = 1.0 if age_group == "older" else 0.0
+            age_prob = 1.0
+
         expression_probs = softmax(outputs[3])
         expression_order = np.argsort(expression_probs)[::-1][:3]
-        expression_top3 = [(EXPRESSION_NAMES[int(i)], float(expression_probs[int(i)]))
-                           for i in expression_order]
+        expression_top3 = [
+            (EXPRESSION_NAMES[int(i)], float(expression_probs[int(i)]))
+            for i in expression_order
+        ]
 
         return {
             "embedding": embedding,
-            "age": age,
+            "age_group": age_group,
+            "age_prob": age_prob,
+            "age_older_prob": age_older_prob,
             "gender": GENDER_NAMES[gender_index],
             "gender_prob": float(gender_probs[gender_index]),
             "expression": EXPRESSION_NAMES[int(expression_order[0])],

@@ -6,11 +6,11 @@ import tempfile
 import shutil
 import csv
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from PIL import Image
 from dataset import MS1MImageFolderDataset
-from analysis.datasets import UTKFaceAlignedDataset, RAFCSVDataset
+from edge.datasets import UTKFaceBinaryDataset, RAFCSVDataset
 
 
 def make_img(path, color, size=(112, 112)):
@@ -43,32 +43,32 @@ def main():
         label = ds_rec.labels[current]
         assert (label == 0) == is_red(image), (label, image.mean(dim=(1, 2)))
 
-        # --- UTK：10~19 岁红色，20~29 岁蓝色；11 岁是坏图 ---
+        # --- UTK：18~34 岁(young)红色，35~49 岁(older)蓝色；20 岁是坏图 ---
         utk = os.path.join(root, "utk")
-        for age in range(10, 30):
-            color = (220, 10, 10) if age < 20 else (10, 10, 220)
+        for age in range(18, 50):
+            color = (220, 10, 10) if age < 35 else (10, 10, 220)
             make_img(os.path.join(utk, f"{age}_0_0_{age}.jpg"), color)
-        with open(os.path.join(utk, "11_0_0_11.jpg"), "wb") as f:
+        with open(os.path.join(utk, "20_0_0_20.jpg"), "wb") as f:
             f.write(b"bad")
         datasets = [
-            UTKFaceAlignedDataset(utk, "train", val_ratio=0.1, test_ratio=0.1,
-                                  seed=2, cache_path=os.path.join(root, "utk.pkl")),
-            UTKFaceAlignedDataset(utk, "val", val_ratio=0.1, test_ratio=0.1,
-                                  seed=2, cache_path=os.path.join(root, "utk.pkl")),
-            UTKFaceAlignedDataset(utk, "test", val_ratio=0.1, test_ratio=0.1,
-                                  seed=2, cache_path=os.path.join(root, "utk.pkl")),
+            UTKFaceBinaryDataset(utk, "train", val_ratio=0.1, test_ratio=0.1,
+                                 seed=2, cache_path=os.path.join(root, "utk.pkl")),
+            UTKFaceBinaryDataset(utk, "val", val_ratio=0.1, test_ratio=0.1,
+                                 seed=2, cache_path=os.path.join(root, "utk.pkl")),
+            UTKFaceBinaryDataset(utk, "test", val_ratio=0.1, test_ratio=0.1,
+                                 seed=2, cache_path=os.path.join(root, "utk.pkl")),
         ]
         located = False
         for ds in datasets:
             relative_paths = [item[0] for item in ds.items]
-            target = [i for i, p in enumerate(relative_paths) if "11_0_0_11" in p]
+            target = [i for i, p in enumerate(relative_paths) if "20_0_0_20" in p]
             if not target:
                 continue
             located = True
             image, current = ds._load_image(target[0])
             assert current != target[0]
-            age = ds.items[current][1]
-            assert (age < 20) == is_red(image), (age, image.mean(dim=(1, 2)))
+            age_group = ds.items[current][1]
+            assert (age_group == 0) == is_red(image), (age_group, image.mean(dim=(1, 2)))
         assert located, "坏图应出现在某个划分中"
 
         # --- RAF：标签 1 红色，标签 7 蓝色；标签 1 的第二张是坏图 ---

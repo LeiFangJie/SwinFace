@@ -4,12 +4,13 @@ import os
 import sys
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO_ROOT))
 
 import numpy as np
 
-import faceid_infer
+from edge_faceid_db.edge_onnx import EdgeOnnxRecognizer
+import edge_faceid_infer as faceid_infer
 
 
 def intersection_area(rect_a, rect_b):
@@ -77,28 +78,53 @@ def test_label_layout_handles_many_faces():
         assert rect[0] >= 0 and rect[2] <= image.shape[1], rect
 
 
+def test_edge_onnx_age_threshold():
+    """AgeHead [1,2] 偏年轻靠拢阈值测试：P(older)=0.52 在 threshold=0.55 时仍判为 young"""
+    class FakeSession:
+        def run(self, _outputs, _feed):
+            return [
+                np.ones((1, 512), dtype=np.float32),
+                np.array([[0.0, np.log(0.52 / 0.48)]], dtype=np.float32),
+                np.array([[3.0, 0.0]], dtype=np.float32),
+                np.array([[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0]], dtype=np.float32),
+            ]
+
+    rec = EdgeOnnxRecognizer.__new__(EdgeOnnxRecognizer)
+    rec.session = FakeSession()
+    rec.input_name = "input"
+    rec.image_size = 112
+    rec.input_grayscale = False
+
+    crop = np.zeros((112, 112, 3), dtype=np.uint8)
+    rec.age_older_threshold = 0.55
+    res_bias = rec.analyze_from_crop(crop)
+    assert res_bias["age_group"] == "young", res_bias
+    assert abs(res_bias["age_older_prob"] - 0.52) < 1e-4, res_bias
+
+    rec.age_older_threshold = 0.50
+    res_strict = rec.analyze_from_crop(crop)
+    assert res_strict["age_group"] == "older", res_strict
+
+
 def main():
     mapping = faceid_infer.parse_prefix_map("02:person_1,03:person_2")
     assert mapping == {"02": "person_1", "03": "person_2"}, mapping
     assert faceid_infer.parse_prefix_map("") == {}
 
-    assert faceid_infer.format_age_range(2.9) == "2.9"
-    assert faceid_infer.format_age_range(9.9) == "9.9"
-    assert faceid_infer.format_age_range(10.0) == "10.0±5"
-    assert faceid_infer.format_age_range(20.5) == "20.5±5"
-    assert faceid_infer.format_age_range(-1.0) == "-1.0"
-    assert faceid_infer.format_age_range(float("nan")) == "-"
+    assert faceid_infer.format_age_group("young", 0.923) == "young (0.92)"
+    assert faceid_infer.format_age_group("older") == "older"
+    assert faceid_infer.format_age_group("-") == "-"
 
     lines = faceid_infer.face_lines(
-        "unknown", 0.4, False, 20.5, "male", 0.9, "Neutral", 0.8,
-        age_range="20.5±5")
+        "unknown", 0.4, False, "young", "male", 0.9, "Neutral", 0.8,
+        age_prob=0.92)
     assert len(lines) == 3 and "unknown" in lines[0][0]
-    assert lines[1][0] == "age: 20.5±5  sex: male (0.90)", lines[1]
+    assert lines[1][0] == "age: young (0.92)  sex: male (0.90)", lines[1]
     assert lines[2][0] == "expr: Neutral 0.80", lines[2]
 
     raw_lines = faceid_infer.face_lines(
-        "unknown", 0.4, False, 20.5, "male", 0.9, "Neutral", 0.8)
-    assert raw_lines[1][0] == "age: 20.5  sex: male (0.90)", raw_lines[1]
+        "unknown", 0.4, False, "older", "male", 0.9, "Neutral", 0.8)
+    assert raw_lines[1][0] == "age: older  sex: male (0.90)", raw_lines[1]
 
     records = [
         {"truth": "person_1", "status": "known", "best_name": "person_1",
@@ -132,6 +158,7 @@ def main():
     test_multi_face_label_layout()
     test_label_avoids_other_face_boxes()
     test_label_layout_handles_many_faces()
+    test_edge_onnx_age_threshold()
 
     print("PASS")
 

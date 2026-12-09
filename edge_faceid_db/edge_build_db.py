@@ -2,14 +2,14 @@
 
 流程：
     扫描 <data-dir>/<身份名>/*.jpg → insightface 检测 + 5 点对齐
-    → MobileNetV2 ONNX 提 512 维特征（L2 归一化）→ 写入 faceid_edge.db
+    → MobileNetV2 ONNX 提 512 维特征（L2 归一化）→ 写入 edge_faceid.db
 
 用法：
     # 在仓库根目录运行
-    python faceid_db/build_db.py --data-dir "D:\\Annotation\\object_detecttion\\recognition_test_data"
+    python edge_faceid_db/edge_build_db.py --data-dir "D:\\Annotation\\object_detecttion\\recognition_test_data"
 
     # 指定数据库与模型
-    python faceid_db/build_db.py --data-dir ... --db faceid_db/faceid_edge.db \
+    python edge_faceid_db/edge_build_db.py --data-dir ... --db edge_faceid_db/edge_faceid.db \
         --onnx swinface_project/output/mobilenetv2_edge/face_multitask.onnx --reset
 """
 
@@ -31,7 +31,8 @@ except ImportError:  # 直接以脚本方式运行
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp"}
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
-DEFAULT_DB = SCRIPT_DIR / "faceid_edge.db"
+DEFAULT_DB = SCRIPT_DIR / "edge_faceid.db"
+# 与 configs/edge_mobilenetv2.py 的 cfg.output 保持一致；换主干训练后用 --onnx 覆盖
 DEFAULT_ONNX = (REPO_ROOT / "swinface_project" / "output" /
                 "mobilenetv2_edge" / "faceid.onnx")
 
@@ -84,10 +85,12 @@ def main() -> int:
                        providers=["CPUExecutionProvider"])
     app.prepare(ctx_id=-1, det_size=(args.det_size, args.det_size))
     edge = EdgeOnnxRecognizer(onnx_path)
+    # 模型标识从 ONNX 所在输出目录名派生，换主干后无需再改这里
+    model_tag = f"edge_{onnx_path.parent.name}_onnx"
 
     conn = sqlite3.connect(db_path)
     conn.executescript(SCHEMA)
-    conn.execute("INSERT OR REPLACE INTO meta VALUES ('model', 'edge_mobilenetv2_onnx')")
+    conn.execute("INSERT OR REPLACE INTO meta VALUES ('model', ?)", (model_tag,))
     conn.execute("INSERT OR REPLACE INTO meta VALUES ('dim', '512')")
     conn.execute("INSERT OR REPLACE INTO meta VALUES ('align', 'arcface112')")
     conn.execute("INSERT OR REPLACE INTO meta VALUES ('backend', 'onnx')")

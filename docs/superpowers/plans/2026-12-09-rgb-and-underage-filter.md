@@ -1,5 +1,7 @@
 # RGB 输入切换与 18 岁以下数据过滤实施计划
 
+> ⚠️ 历史文档：文中命令与文件名在 2026-12-09 的 edge/ 重构后已失效，现行命令以仓库根目录 SUMMARY.md 为准。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 将 MobileNetV2 边缘端训练与评估配置切回 RGB 输入，并在年龄/性别数据管线（UTK-Face 与 Adience）中增加可一键开关的未成年人（`< 18` 岁）过滤规则，同时保持推理与部署脚本不变。

@@ -4,7 +4,7 @@ import os
 import sys
 import tempfile
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import numpy as np
 import torch
@@ -13,10 +13,11 @@ from onnx import helper, numpy_helper, TensorProto
 from easydict import EasyDict as edict
 
 from analysis import _resolve_num_workers
-from backbones.mobilenetv2 import MobileNetV2Backbone
+from edge.backbones import EdgeResNet34Backbone
+from edge.backbones import MobileNetV2Backbone
 from lr_scheduler import build_scheduler
-from train_edge import resolve_eval_checkpoint
-from export_onnx import validate_ovm_graph
+from edge.train import resolve_eval_checkpoint
+from edge.export_onnx import validate_ovm_graph
 from utils.utils_config import get_config
 
 
@@ -29,14 +30,17 @@ def test_resolve_num_workers():
 
 def test_backbone_probe_keeps_bn_stats():
     """构造主干的通道探测不得更新 BatchNorm 统计量"""
-    backbone = MobileNetV2Backbone(pretrained=False)
-    batch_norms = [m for m in backbone.modules() if isinstance(m, torch.nn.BatchNorm2d)]
-    assert batch_norms
-    for bn in batch_norms:
-        assert bn.num_batches_tracked.item() == 0, "探测过程更新了 BN 统计量"
-        assert torch.allclose(bn.running_var, torch.ones_like(bn.running_var))
-        assert torch.allclose(bn.running_mean, torch.zeros_like(bn.running_mean))
-    assert backbone.training is True, "探测后应恢复训练模式"
+    for backbone in (
+        MobileNetV2Backbone(pretrained=False),
+        EdgeResNet34Backbone(pretrained=False),
+    ):
+        batch_norms = [m for m in backbone.modules() if isinstance(m, torch.nn.BatchNorm2d)]
+        assert batch_norms
+        for bn in batch_norms:
+            assert bn.num_batches_tracked.item() == 0, "探测过程更新了 BN 统计量"
+            assert torch.allclose(bn.running_var, torch.ones_like(bn.running_var))
+            assert torch.allclose(bn.running_mean, torch.zeros_like(bn.running_mean))
+        assert backbone.training is True, "探测后应恢复训练模式"
 
 
 def test_scheduler_initializes_warmup_and_tolerates_legacy_state():
@@ -117,7 +121,7 @@ def test_ovm_validator_rejects_bad_group_and_transa():
 
 def test_config_has_no_width_mult():
     """宽度倍率参数已移除，避免误导"""
-    cfg = get_config("configs/config_mobilenetv2")
+    cfg = get_config("configs/edge_mobilenetv2")
     assert not hasattr(cfg, "width_mult")
 
 

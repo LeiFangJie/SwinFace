@@ -3,11 +3,11 @@
 import os
 import sys
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 import torch
 from losses import CombinedMarginLoss
-from edge_classifier import MarginSoftmaxHead
+from edge.classifier import MarginSoftmaxHead
 
 
 def main():

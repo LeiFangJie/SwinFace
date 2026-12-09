@@ -8,8 +8,15 @@ def get_model(name, **kwargs):
         return SwinTransformer(num_classes=num_features)
 
     elif name == "mobilenetv2":
-        from .mobilenetv2 import MobileNetV2Backbone
+        from edge.backbones import MobileNetV2Backbone
         return MobileNetV2Backbone(
+            num_features=kwargs.get("num_features", 512),
+            pretrained=kwargs.get("pretrained", True),
+        )
+
+    elif name == "edge_resnet34":
+        from edge.backbones import EdgeResNet34Backbone
+        return EdgeResNet34Backbone(
             num_features=kwargs.get("num_features", 512),
             pretrained=kwargs.get("pretrained", True),
         )

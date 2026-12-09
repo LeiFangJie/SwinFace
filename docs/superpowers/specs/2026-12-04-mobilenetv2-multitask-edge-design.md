@@ -1,5 +1,7 @@
 # SwinFace 轻量化改造设计文档（MobileNetV2 边缘端 4 任务单 ONNX 模型）
 
+> ⚠️ 历史文档：文中命令与文件名在 2026-12-09 的 edge/ 重构后已失效，现行命令以仓库根目录 SUMMARY.md 为准。
+
 > 日期：2026-12-04  
 > 工作目录：`E:\ov4600_models\facial-provider\SwinFace`  
 > 运行环境：`C:\Users\admin\miniforge3\envs\insightface`（Windows 11 + 单卡 NVIDIA GeForce RTX 5060 Laptop GPU，PyTorch 2.14.0+cu130，torchvision 0.29.0+cu130，onnx 1.23.2，onnxruntime 1.32.0，cv2 5.1.0，sklearn 1.9.1，tensorboard 2.21.0；未安装 `timm`、`mxnet`、`pandas`）

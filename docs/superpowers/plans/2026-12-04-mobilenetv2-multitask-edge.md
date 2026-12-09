@@ -1,5 +1,7 @@
 # SwinFace MobileNetV2 边缘端 4 任务改造实施计划
 
+> ⚠️ 历史文档：文中命令与文件名在 2026-12-09 的 edge/ 重构后已失效，现行命令以仓库根目录 SUMMARY.md 为准。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 在现有 SwinFace 源码基础上新增 MobileNetV2 + YOLO 风格 FPN/PAN 颈部 + 4 解耦 Head 的轻量化人脸模型，用本地 MS1MV2 / UTK-Face_aligned_112 / RAF-DB 在 Windows 单卡完成 4 任务联合训练，并导出单文件 ONNX（单次前向输出 embedding / age / gender / expression）。

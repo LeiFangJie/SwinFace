@@ -174,17 +174,23 @@
 **新增**
 | 文件 | 说明 |
 |---|---|
-| `swinface_project/backbones/mobilenetv2.py` | MobileNetV2 多尺度主干（BN 探测在 eval 模式进行） |
-| `swinface_project/analysis/edge_model.py` | YOLOPANNeck + 4 个解耦 Head + `EdgeMultiTaskFaceNet` |
-| `swinface_project/edge_classifier.py` | 单卡 MarginSoftmaxHead（8.5 万类） |
-| `swinface_project/train_edge.py` | 单卡 4 任务训练入口（步数计划、数据/模型/训练/评估/保存分函数） |
-| `swinface_project/export_onnx.py` | 单 ONNX 导出、图简化、OVM 校验、数值校验 |
-| `faceid_infer.py` | 单文件 FaceID 推理：检测 → 112 对齐 → ONNX 4 任务 → 1:N → 可视化/CSV/指标；年龄回归值 + 可选年龄段（默认开启），表情只显示 top1；多人场景标签按列布局 + 自适应字号 + 上下避让，避免互相压盖 |
-| `faceid_db/build_db.py` | 用 MobileNetV2 ONNX 建库（SQLite） |
-| `faceid_db/edge_onnx.py` | 共享 ONNX 推理封装（embedding/年龄/性别/表情） |
-| `faceid_db/faceid_edge.db` | 5 人 × 24 张 NIR 建库向量（120 条）；**当前为旧模型 embedding，新模型必须重建** |
-| `swinface_project/configs/config_mobilenetv2.py` | 边缘端训练配置（逐行注释、真实本地路径、纯步数表达；25,000 步 / 表情 50:50 采样 / 表情损失权重 2.0） |
-| `swinface_project/tests/*.py` | 18 个纯 Python 测试脚本 |
+| `swinface_project/edge/` | **边缘端 4 任务的唯一代码包**（与原版 SwinFace 解耦，原版文件保持原名不改动） |
+| `swinface_project/edge/backbones.py` | MobileNetV2 + ResNet34 多尺度主干（BN 探测在 eval 模式进行） |
+| `swinface_project/edge/model.py` | YOLOPANNeck + 4 个解耦 Head + `EdgeMultiTaskFaceNet` + `build_edge_model` |
+| `swinface_project/edge/classifier.py` | 单卡 MarginSoftmaxHead（8.5 万类） |
+| `swinface_project/edge/datasets.py` | UTK/RAF/MS1M 数据集、年龄段映射与 +5 岁缓冲、缓存划分 |
+| `swinface_project/edge/dataloaders.py` | 四路 transform 与 DataLoader 工厂 |
+| `swinface_project/edge/evaluate.py` | 识别 TAR@FAR（10 折 + 全局）、UTK 二分类评估、RAF 评估、KPI 自检 |
+| `swinface_project/edge/train.py` | 单卡 4 任务训练入口（步数计划、数据/模型/训练/评估/保存分函数） |
+| `swinface_project/edge/export_onnx.py` | 单 ONNX 导出、图简化、OVM 校验、数值校验 |
+| `swinface_project/edge/tests/` | 19 个纯 Python 测试脚本（`test_edge_*.py`） |
+| `edge_faceid_infer.py` | 单文件 FaceID 推理：检测 → 112 对齐 → ONNX 4 任务 → 1:N → 可视化/CSV/指标；年龄按年龄段输出，表情只显示 top1；多人场景标签按列布局 + 自适应字号 + 上下避让 |
+| `edge_faceid_db/edge_build_db.py` | 用边缘 ONNX 建库（SQLite） |
+| `edge_faceid_db/edge_onnx.py` | 共享 ONNX 推理封装（embedding/年龄段/性别/表情） |
+| `edge_faceid_db/edge_faceid.db` | 5 人 × 24 张 NIR 建库向量（120 条）；**当前为旧模型 embedding，新模型必须重建** |
+| `swinface_project/configs/edge_mobilenetv2.py` | 边缘端训练配置（逐行注释、真实本地路径、纯步数表达） |
+| `swinface_project/configs/edge_resnet34.py` | ResNet34 试验配置（**EXPERIMENTAL**：默认不启用、无已训练权重，仅显式 `--config` 指定时生效） |
+| ~~`swinface_project/analysis/edge_model.py`~~ | **已删除**（2026-12-09 清理）：旧年龄回归版模型，无人引用，由 `edge/model.py` 取代 |
 
 **修改**
 | 文件 | 说明 |
@@ -202,46 +208,46 @@
 
 ---
 
-## 七、常用命令（`swinface_project` 内；FaceID 相关命令在仓库根目录运行）
+## 七、常用命令（训练/导出在 `swinface_project` 内；FaceID 命令在仓库根目录运行）
 
 ```powershell
 $py = "C:\Users\admin\miniforge3\envs\insightface\python.exe"
 
 # 训练（正式）
-& $py train_edge.py configs/config_mobilenetv2
+& $py edge\train.py --config configs/edge_mobilenetv2
 
 # 冒烟训练（10 步）
-& $py train_edge.py configs/config_mobilenetv2 --max-steps 10
+& $py edge\train.py --config configs/edge_mobilenetv2 --max-steps 10
 
 # 断点续训
-& $py train_edge.py configs/config_mobilenetv2 --resume
+& $py edge\train.py --config configs/edge_mobilenetv2 --resume
 
 # 只评估（默认加载 best_model.pt）
-& $py train_edge.py configs/config_mobilenetv2 --eval-only
-& $py train_edge.py configs/config_mobilenetv2 --eval-only --weight output\mobilenetv2_edge\checkpoint_step_0.pt
+& $py edge\train.py --config configs/edge_mobilenetv2 --eval-only
+& $py edge\train.py --config configs/edge_mobilenetv2 --eval-only --weight output\mobilenetv2_edge\checkpoint_step_0.pt
 
 # 导出单 ONNX（opset9 / batch1）
-& $py export_onnx.py --config configs/config_mobilenetv2 `
+& $py edge\export_onnx.py --config configs/edge_mobilenetv2 `
     --weight output\mobilenetv2_edge\best_model.pt `
     --output output\mobilenetv2_edge\faceid.onnx
 
 # 全部测试
-foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
+foreach ($t in Get-ChildItem edge\tests\test_*.py) { & $py $t.FullName }
 ```
 
 **FaceID 相关命令（仓库根目录）**
 ```powershell
-# 建库（默认输出 faceid_db/faceid_edge.db）
-& $py faceid_db/build_db.py --data-dir "D:\Annotation\object_detecttion\recognition_test_data" --reset
+# 建库（默认输出 edge_faceid_db/edge_faceid.db）
+& $py edge_faceid_db\edge_build_db.py --data-dir "D:\Annotation\object_detecttion\recognition_test_data" --reset
 
 # 推理 + 1:N + 可视化 + 指标（默认输出 outputs/）
 # 年龄默认只显示年龄段（不显示回归值），表情只显示 top1
-& $py faceid_infer.py --images "D:\Annotation\object_detecttion\face_eyes_26_9_9\images" `
+& $py edge_faceid_infer.py --images "D:\Annotation\object_detecttion\face_eyes_26_9_9\images" `
     --n 100 --out outputs\faceid_edge --sheet
 
-# 只显示回归年龄，不显示年龄段
-& $py faceid_infer.py --images "D:\Annotation\object_detecttion\face_eyes_26_9_9\images" `
-    --n 100 --out outputs\faceid_edge_raw --no-age-range
+# 调整年龄段判定阈值（默认 0.55，P(中老年)>=阈值 判为中老年）
+& $py edge_faceid_infer.py --images "D:\Annotation\object_detecttion\face_eyes_26_9_9\images" `
+    --n 100 --out outputs\faceid_edge --age-older-threshold 0.5
 
 # 说明：不要用 Windows 的 py 启动器，它会绕过当前 conda 环境导致
 # ModuleNotFoundError: No module named 'insightface'；请用 python 或上面的 $py 绝对路径。
@@ -253,7 +259,7 @@ foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
 
 | 项目 | 结果 |
 |---|---|
-| 单元/冒烟测试 | **18/18 通过** |
+| 单元/冒烟测试 | **19/19 通过**（`swinface_project/edge/tests/`） |
 | 数据管线 | 识别 826,449、年龄/性别 30,018、表情 44,834；三路 batch 形状正确 |
 | 三方划分 | MS1M 83,742/1,000/1,000；UTK 19,302/2,400/2,400；Adience 10,716/3,291/3,445；RAF 11,046/1,225/test |
 | 训练计划 | 25,000 步；识别 2.4 遍、年龄/性别 16.7 遍、表情 22.3 遍；warmup 1,250 步 |
@@ -270,7 +276,7 @@ foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
 | FaceID NIR 实测（旧模型） | 100 张同分布 NIR：MobileNetV2 top-1 0.711 / EER 0.386；buffalo_s top-1 1.000 / EER 0.145 |
 | FaceID 阈值标定（旧模型） | 200 张 NIR：genuine 均值 0.814 / p50 0.817；impostor 均值 0.757 / p50 0.793；EER **0.427 @ 0.806**；阈值 0.4 时 FDIR 代理 **98.9%**，会把所有人都判为已知；新模型需重建库并重新标定 |
 | FaceID 年龄分段 | `0-2 / 3-9 / 10-19 / 20-29 / 30-39 / 40-49 / 50-59 / 60+`；边界 2.9→0-2、3.0→3-9、59.9→50-59、60→60+，测试通过 |
-| 多人标签布局 | 3 人图三块标签两两重叠面积为 0、不越界、不遮挡其他人脸框；上方会压框时自动转下方；21 人极端场景矩形仍有效；`test_faceid_infer.py` 新增 3 个用例，全部通过 |
+| 多人标签布局 | 3 人图三块标签两两重叠面积为 0、不越界、不遮挡其他人脸框；上方会压框时自动转下方；21 人极端场景矩形仍有效；`test_edge_faceid_infer.py` 新增 3 个用例，全部通过 |
 | ONNX 导出 | opset 9、batch 1、15.99MB，与 PyTorch 最大误差 2.15e-06 |
 | ONNX 算子核对 | 仅 Add/Clip/Concat/Conv/Flatten/Gemm/GlobalAveragePool/Upsample |
 | 双后端推理 | PyTorch 与 ONNX 输出一致 |
@@ -301,14 +307,14 @@ foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
 18. **RandAugment 强度**：torchvision 默认 31 分箱，已将 `num_magnitude_bins` 显式设为 11，`magnitude=9` 对应 0~10 语义下的 90% 强度，与配置注释一致。
 19. **日志口径**：训练日志输出窗口平均损失、当前/目标遍数、backbone/head 学习率、步速与 ETA；验证日志单行输出关键指标并标注 `val`；`--eval-only` 标注"最终测试集"。
 20. **缓存版本**：MS1M 索引版本升到 2、UTK 划分版本升到 2；旧的 `ms1m_cache.pkl` / `utk_cache.pkl` 会自动重建（首次启动会重新扫描 MS1M，耗时较长）。
-21. **FaceID 推理与建库**：`faceid_infer.py` 使用 insightface `buffalo_s` 检测+5 点对齐，再用 `faceid_db/edge_onnx.py` 跑 MobileNetV2 ONNX；支持 1:N、可视化、CSV（新增 `age_range` 列）、metrics.json、contact sheet。模型年龄输出仍是回归值，标注默认显示年龄段（`--age-range` 开启，不显示连续值），`--no-age-range` 时只显示回归值；表情只显示 top1。默认阈值 0.80 是**旧模型 embedding 分布**下的实测 EER 点（EER 0.427 @ 0.806），仅适合闭环演示；人脸库已用新模型重建，但阈值仍需在新 embedding 分布上重新标定；`--fallback-whole` 用于已裁剪人脸。
+21. **FaceID 推理与建库**：`edge_faceid_infer.py` 使用 insightface `buffalo_s` 检测+5 点对齐，再用 `edge_faceid_db/edge_onnx.py` 跑 MobileNetV2 ONNX；支持 1:N、可视化、CSV（新增 `age_range` 列）、metrics.json、contact sheet。模型年龄输出仍是回归值，标注默认显示年龄段（`--age-range` 开启，不显示连续值），`--no-age-range` 时只显示回归值；表情只显示 top1。默认阈值 0.80 是**旧模型 embedding 分布**下的实测 EER 点（EER 0.427 @ 0.806），仅适合闭环演示；人脸库已用新模型重建，但阈值仍需在新 embedding 分布上重新标定；`--fallback-whole` 用于已裁剪人脸。
 22. **NIR 域偏移**：旧模型只在 RGB 数据上训练。100 张车内 NIR 实测 top-1 0.711 / EER 0.386，明显弱于 buffalo_s 的 top-1 1.000 / EER 0.145；200 张标定中阈值 0.4 时 FDIR 代理 98.9%，说明**降低阈值不能解决域偏移**，只会让未知脸全部被接受。接入车载 NIR 前需要 NIR 微调/域适应，并重新标定阈值与重建人脸库。
-23. **FaceID 年龄分段**：默认 `0-2 / 3-9 / 10-19 / 20-29 / 30-39 / 40-49 / 50-59 / 60+`，采用半开区间 `[low, high)`（2.9→0-2、3.0→3-9）。依据是 test 集 age MAE 约 6.0 岁、val 约 5.9 岁：成人段宽小于 10 岁没有区分意义，儿童单独细分便于车载 OMS 使用；分段表集中在 `faceid_infer.py` 的 `AGE_BINS`，修改后无需重建模型。
+23. **FaceID 年龄分段**：默认 `0-2 / 3-9 / 10-19 / 20-29 / 30-39 / 40-49 / 50-59 / 60+`，采用半开区间 `[low, high)`（2.9→0-2、3.0→3-9）。依据是 test 集 age MAE 约 6.0 岁、val 约 5.9 岁：成人段宽小于 10 岁没有区分意义，儿童单独细分便于车载 OMS 使用；分段表集中在 `edge_faceid_infer.py` 的 `AGE_BINS`，修改后无需重建模型。
 24. **运行解释器**：Windows 的 `py` 启动器指向系统 Python 3.12（无 insightface），即使已激活 conda 环境也可能报 `ModuleNotFoundError`；请用 `python` 或 `C:\Users\admin\miniforge3\envs\insightface\python.exe`。
 25. **多人标签布局**：原 `draw_face` 逐脸独立放置标签且字号固定 1.1，块宽可达 496px，多人场景必然互相压盖。现改为 `draw_faces` 汇总全部人脸后，按中心 x 均分列宽，标签块限制在本列内并自适应字号（1.1→最低 0.35）；优先放框上方，若压到其它人脸框则按重叠面积改放框下方；人脸数极多导致列宽退化时矩形夹取到图像范围内。`draw_face` 仍可单独调用（`x_limits` / `avoid_boxes` 均为可选参数）。
 26. **表情采样与评估口径**：训练时 RAF:AffectNet = 50:50（按数据集总权重归一）。验证/测试**不抽样**；`expr_acc1` 为两个数据集各自 acc1 的等权平均（RAF/AffectNet 各占 50%），不是样本加权。原因是 val 为 RAF 1,225 / AffectNet 698、test 为 RAF 3,068 / AffectNet 2,799，样本加权会让选型偏向 RAF；日志同时保留 `expr_acc1_weighted` 和分数据集 `raf` / `aff`，便于核对。
 27. **训练损失权重 ≠ 选型权重**：训练反传用识别 1.0 / 年龄 0.05 / 性别 1.0 / 表情 2.0；`score_weights=(0.40,0.20,0.20,0.20)` 只用于 val 选 checkpoint，不反传。年龄 0.05 是因为 LDSLoss 单位为「年²」、raw loss 天然在几十到几百，需压低到与其他任务同量级；它不是「年龄只占 5% 重要性」，年龄的 20% 体现在选型分数里。
-28. **新模型部署迁移**：`output/mobilenetv2_edge/faceid.onnx` 是新模型导出；`faceid_db/faceid_edge.db` 已用该 ONNX 重建（120 条向量，与旧库逐条不同）；旧阈值 0.80 不能直接沿用，需在新 embedding 分布上重新标定 genuine/impostor 阈值。
+28. **新模型部署迁移**：`output/mobilenetv2_edge/faceid.onnx` 是新模型导出；`edge_faceid_db/edge_faceid.db` 已用该 ONNX 重建（120 条向量，与旧库逐条不同）；旧阈值 0.80 不能直接沿用，需在新 embedding 分布上重新标定 genuine/impostor 阈值。
 
 ---
 
@@ -332,10 +338,10 @@ foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
 |---|---|---|
 | 训练/验证 transform | `swinface_project/analysis/__init__.py` | `_maybe_gray` 在四条 transform 首位插入 `Grayscale(3)`（PIL `convert("L")`，ITU-R 601-2） |
 | 1:1 评估读图 | `swinface_project/eval/verification.py` | `load_pair_arrays(..., input_grayscale=False)`，开启时 `convert("L").convert("RGB")` |
-| 训练装载 | `swinface_project/train_edge.py` | `build_data` 把 `cfg.input_grayscale` 传入 `load_pair_arrays` |
+| 训练装载 | `swinface_project/edge/train.py` | `build_data` 把 `cfg.input_grayscale` 传入 `load_pair_arrays` |
 | 导出 | `swinface_project/export_onnx.py` | `set_preprocess_metadata` 把开关写入 ONNX `metadata_props["input_grayscale"]` |
-| 部署推理 | `faceid_db/edge_onnx.py` | `EdgeOnnxRecognizer` 从 ONNX 元数据读取；旧模型缺省按 RGB |
-| 开关 | `swinface_project/configs/config_mobilenetv2.py` | `config.input_grayscale = True` |
+| 部署推理 | `edge_faceid_db/edge_onnx.py` | `EdgeOnnxRecognizer` 从 ONNX 元数据读取；旧模型缺省按 RGB |
+| 开关 | `swinface_project/configs/edge_mobilenetv2.py` | `config.input_grayscale = True` |
 
 模型结构、ONNX 输入形状 `[1,3,112,112]`、OVM 算子表均不变；灰度通过复制 3 通道实现。
 
@@ -343,9 +349,9 @@ foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
 
 | 测试 | 结果 |
 |---|---|
-| `tests/test_edge_grayscale_input.py` | PASS（四条 transform、dataset 链路、`load_pair_arrays`、ONNX blob、PIL/cv2 亮度最大差 1） |
-| `tests/test_pairs_verification.py` | PASS |
-| `tests/test_onnx_export.py` | PASS（ONNX 元数据 `input_grayscale=1`，opset 9 / batch 1，数值误差 3.19e-16） |
+| `edge/tests/test_edge_grayscale_input.py` | PASS（四条 transform、dataset 链路、`load_pair_arrays`、ONNX blob、PIL/cv2 亮度最大差 1） |
+| `edge/tests/test_edge_pairs_verification.py` | PASS |
+| `edge/tests/test_edge_onnx_export.py` | PASS（ONNX 元数据 `input_grayscale=1`，opset 9 / batch 1，数值误差 3.19e-16） |
 
 ### 注意事项
 
@@ -367,7 +373,7 @@ foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
 
 | 模块 | 文件 | 修改内容 |
 |---|---|---|
-| 训练配置 | `swinface_project/configs/config_mobilenetv2.py` | `config.input_grayscale = False`；新增 `config.filter_underage = True` 与 `config.min_age = 18`（本地 `total_step` 已调整为 `30000`） |
+| 训练配置 | `swinface_project/configs/edge_mobilenetv2.py` | `config.input_grayscale = False`；新增 `config.filter_underage = True` 与 `config.min_age = 18`（本地 `total_step` 已调整为 `30000`） |
 | 数据集划分与加载 | `swinface_project/analysis/datasets.py` | `build_utk_split`、`UTKFaceAlignedDataset`、`build_adience_items`、`AdienceDataset` 新增 `min_age=None` 参数；过滤 `age < min_age` 样本，并在 `utk_cache.pkl` 写入及校验 `min_age` 实现缓存隔离 |
 | DataLoader 工厂 | `swinface_project/analysis/__init__.py` | `_build_edge_age_gender_datasets` 读取 `config.filter_underage` / `config.min_age`，向 `train` / `val` / `test` 同步透传 `min_age`（未配置时默认不启用，保持向后兼容） |
 | 单元测试 | `swinface_project/tests/test_config_build.py`、`test_analysis_datasets.py`、`test_adience_affectnet_datasets.py`、`test_edge_dataloaders.py` | 补充配置默认值、UTK/Adience `min_age` 边界值（18 岁保留、17/17.5 岁过滤）、缓存隔离及开关关闭回归测试 |

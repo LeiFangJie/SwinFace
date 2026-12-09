@@ -2,11 +2,11 @@
 def build_model(cfg):
     """构建模型
 
-    network == "mobilenetv2" 时返回边缘端 4 任务模型；
+    network 为边缘端主干（mobilenetv2 / edge_resnet34）时返回边缘端 4 任务模型；
     其余情况保持原 SwinFace（backbone + FAM + TSS + OM）路径。
     """
-    if getattr(cfg, "network", None) == "mobilenetv2":
-        from analysis.edge_model import build_edge_model
+    if getattr(cfg, "network", None) in ("mobilenetv2", "edge_resnet34"):
+        from edge.model import build_edge_model
         return build_edge_model(cfg)
 
     # 原 SwinFace 分支延迟导入，避免未安装 timm 时影响边缘端路径
