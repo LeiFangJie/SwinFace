@@ -57,7 +57,11 @@ config.img_size = 112
 # 是否把输入转成灰度（3 通道复制）：训练/验证/测试/1:1 评估/推理必须一致
 # 开启后模型结构、ONNX 形状（[1,3,112,112]）与 OVM 算子表均不变，
 # 但 faceid_db 向量库必须重建、阈值必须重新标定
-config.input_grayscale = True
+config.input_grayscale = False
+# DMS 适配：是否在训练/验证/测试前过滤未成年人（< min_age）数据；设为 False 可一键关闭
+config.filter_underage = True
+# 年龄过滤下限（岁），仅在 filter_underage=True 时生效
+config.min_age = 18
 # 每个身份最多保留的图片数；保留全部 84,742 个身份，只减少每身份样本
 config.rec_max_images_per_id = 10
 # 识别任务的每步图片数；配合每身份 10 张，识别集走完一遍约 10,331 步
@@ -98,7 +102,7 @@ config.adience_test_fold = 4
 # -----------------------------------------------------------------------------
 
 # 总训练步数；当前 25000 步 = 识别集 82.6 万 ÷ batch 80 × 2.42 遍
-config.total_step = 25000
+config.total_step = 30000
 # 预热步数，约为总步数的 5%
 config.warmup_step = 1250
 # 以下为换算后的参考信息，由数据量和 batch 决定，不需要配置：
