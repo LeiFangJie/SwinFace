@@ -63,6 +63,22 @@ def main():
         sp2 = build_utk_split(utk, val_ratio=0.2, test_ratio=0.2, seed=3, cache_path=cache)
         assert sp2["val"] == sp["val"] and sp2["test"] == sp["test"]
 
+        # 使用同一 cache 路径验证 min_age 过滤与缓存隔离（18 岁保留，17 岁及以下过滤）
+        sp_adult = build_utk_split(utk, val_ratio=0.2, test_ratio=0.2,
+                                   seed=3, cache_path=cache, min_age=18)
+        all_adult_ages = [
+            age for split_key in ("train", "val", "test")
+            for _, age, _ in sp_adult[split_key]
+        ]
+        assert len(all_adult_ages) == 12, len(all_adult_ages)
+        assert all(age >= 18 for age in all_adult_ages), all_adult_ages
+        assert 18 in all_adult_ages
+        for split_key in ("train", "val", "test"):
+            ds_adult = UTKFaceAlignedDataset(
+                utk, split_key, val_ratio=0.2, test_ratio=0.2,
+                seed=3, cache_path=cache, min_age=18)
+            assert all(age >= 18 for _, age, _ in ds_adult.items)
+
         raf = os.path.join(root, "raf")
         os.makedirs(raf, exist_ok=True)
         for split in ["train", "test"]:

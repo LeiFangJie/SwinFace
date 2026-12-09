@@ -130,11 +130,40 @@ def test_ms1m_identity_sampling(root):
     assert len(ds_all) == 10, len(ds_all)
 
 
+def test_adience_min_age_filter(root):
+    """验证 Adience min_age 过滤：17.5/17 被过滤，18/28.5 被保留"""
+    adience = os.path.join(root, "adience_age_filter")
+    fold_entries = {
+        0: [("u1", "a.jpg", "1", "(15, 20)", "m"),
+            ("u2", "b.jpg", "2", "18", "f")],
+        1: [("u3", "c.jpg", "3", "17", "m"),
+            ("u4", "d.jpg", "4", "(25, 32)", "f")],
+        2: [("u5", "e.jpg", "5", "28", "m")],
+        3: [("u6", "f.jpg", "6", "(15, 20)", "f"),
+            ("u7", "g.jpg", "7", "18", "m")],
+        4: [("u8", "h.jpg", "8", "17", "f"),
+            ("u9", "i.jpg", "9", "(25, 32)", "m")],
+    }
+    for fold, entries in fold_entries.items():
+        _write_adience_fold(os.path.join(adience, f"fold_{fold}_data.txt"), entries)
+        for user_id, orig, face_id, _, _ in entries:
+            file_name = f"landmark_aligned_face.{face_id}.{orig}"
+            make_img(os.path.join(adience, "aligned", user_id, file_name))
+
+    for split, expected_ages in (("train", [18.0, 28.0, 28.5]),
+                                 ("val", [18.0]),
+                                 ("test", [28.5])):
+        ds = AdienceDataset(adience, split=split, val_fold=3, test_fold=4, min_age=18)
+        ages = sorted(age for _, age, _ in ds.items)
+        assert ages == expected_ages, (split, ages)
+
+
 def main():
     root = tempfile.mkdtemp()
     try:
         test_age_parser()
         test_adience_dataset(root)
+        test_adience_min_age_filter(root)
         test_affectnet_dataset(root)
         test_ms1m_identity_sampling(root)
     finally:

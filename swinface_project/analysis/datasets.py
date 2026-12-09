@@ -582,11 +582,12 @@ def _bucket_split_counts(total, val_ratio, test_ratio):
 
 def build_utk_split(root_dir: str, val_ratio: float = 0.1, test_ratio: float = 0.1,
                     seed: int = 2048, cache_path: str = None,
-                    force: bool = False) -> dict:
+                    force: bool = False, min_age: float = None) -> dict:
     """构建（或加载）UTK-Face 的按 (gender, age_bin) 分层三方划分
 
     每 10 岁一个年龄桶，每个桶内随机抽取 val_ratio 进入验证集、
     test_ratio 进入测试集（至少各 1 张，且至少留 1 张训练图）。
+    min_age 不为 None 时过滤年龄小于 min_age 的样本（并在缓存中校验）。
     划分结果落盘缓存，保证跨次运行一致。
     """
     root_abs = os.path.abspath(root_dir)
@@ -596,7 +597,8 @@ def build_utk_split(root_dir: str, val_ratio: float = 0.1, test_ratio: float = 0
         if (cached.get("version") == UTK_SPLIT_VERSION and cached.get("root") == root_abs
                 and cached.get("val_ratio") == val_ratio
                 and cached.get("test_ratio") == test_ratio
-                and cached.get("seed") == seed):
+                and cached.get("seed") == seed
+                and cached.get("min_age") == min_age):
             return cached
 
     buckets = {}
@@ -609,6 +611,8 @@ def build_utk_split(root_dir: str, val_ratio: float = 0.1, test_ratio: float = 0
                 continue
             age, gender = parsed
             age = min(max(age, 1), 116)
+            if min_age is not None and age < min_age:
+                continue
             bucket_key = (gender, min(age // 10, 11))
             relative_path = os.path.relpath(os.path.join(current_root, file_name), root_abs)
             buckets.setdefault(bucket_key, []).append((relative_path, age, gender))
@@ -632,6 +636,7 @@ def build_utk_split(root_dir: str, val_ratio: float = 0.1, test_ratio: float = 0
         "val_ratio": val_ratio,
         "test_ratio": test_ratio,
         "seed": seed,
+        "min_age": min_age,
         "train": train_items,
         "val": val_items,
         "test": test_items,
@@ -647,14 +652,15 @@ class UTKFaceAlignedDataset(torch.utils.data.Dataset):
     """UTK-Face 已对齐 112x112 数据集（年龄回归 + 性别分类）"""
 
     def __init__(self, root_dir, split="train", val_ratio=0.1, test_ratio=0.1,
-                 seed=2048, cache_path=None, transform=None):
+                 seed=2048, cache_path=None, transform=None, min_age=None):
         if split not in ("train", "val", "test"):
             raise ValueError(f"split 只能是 train / val / test，收到: {split}")
         self.root_dir = os.path.abspath(root_dir)
         self.split = split
         self.split_info = build_utk_split(self.root_dir, val_ratio=val_ratio,
                                           test_ratio=test_ratio,
-                                          seed=seed, cache_path=cache_path)
+                                          seed=seed, cache_path=cache_path,
+                                          min_age=min_age)
         self.items = self.split_info[split]
         if transform is not None:
             self.transform = transform
@@ -858,12 +864,14 @@ def _parse_adience_age(age_text: str):
         return None
 
 
-def build_adience_items(root_dir: str, val_fold: int = 3, test_fold: int = 4):
+def build_adience_items(root_dir: str, val_fold: int = 3, test_fold: int = 4,
+                        min_age: float = None):
     """解析 Adience 的 5 折标注，返回 (训练条目, 验证条目, 测试条目, 缺失图片数)
 
     条目格式: (图片绝对路径, 年龄 float, 性别 int)
     性别按 UTK 约定映射（0=男、1=女）；性别未知或年龄无法解析的样本直接跳过，
     因为年龄回归和性别分类共用同一批样本，任一标签缺失都无法计算完整损失。
+    min_age 不为 None 时过滤年龄小于 min_age 的样本。
     """
     if val_fold not in range(5) or test_fold not in range(5):
         raise ValueError(f"val_fold/test_fold 必须在 0~4 之间，收到: {val_fold}/{test_fold}")
@@ -892,6 +900,8 @@ def build_adience_items(root_dir: str, val_fold: int = 3, test_fold: int = 4):
             age = _parse_adience_age(age_text)
             if age is None:
                 continue
+            if min_age is not None and age < min_age:
+                continue
             file_name = ADIENCE_FACE_NAME_TEMPLATE.format(
                 face_id=face_id, original_image=original_image)
             image_path = os.path.join(aligned_dir, user_id, file_name)
@@ -917,13 +927,15 @@ class AdienceDataset(torch.utils.data.Dataset):
     因此可以直接用 ConcatDataset 与 UTK 合并。
     """
 
-    def __init__(self, root_dir, split="train", val_fold=3, test_fold=4, transform=None):
+    def __init__(self, root_dir, split="train", val_fold=3, test_fold=4,
+                 transform=None, min_age=None):
         if split not in ("train", "val", "test"):
             raise ValueError(f"split 只能是 train / val / test，收到: {split}")
         self.root_dir = os.path.abspath(root_dir)
         self.split = split
         train_items, val_items, test_items, missing = build_adience_items(
-            self.root_dir, val_fold=val_fold, test_fold=test_fold)
+            self.root_dir, val_fold=val_fold, test_fold=test_fold,
+            min_age=min_age)
         self.items = {"train": train_items, "val": val_items, "test": test_items}[split]
         if missing:
             logging.warning("Adience 有 %d 条标注找不到对应图片，已跳过", missing)
