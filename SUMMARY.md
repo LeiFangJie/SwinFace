@@ -1,9 +1,9 @@
 # SUMMARY — SwinFace 轻量化改造（MobileNetV2 边缘端 4 任务模型）
 
-> 日期：2026-12-05（更新 2026-12-08）  
+> 日期：2026-12-05（更新 2026-12-09）  
 > 分支：`feature/edge-mobilenetv2-4task`（基于 `main`，未合并）  
-> 设计文档：`docs/superpowers/specs/2026-12-04-mobilenetv2-multitask-edge-design.md`  
-> 实施计划：`docs/superpowers/plans/2026-12-04-mobilenetv2-multitask-edge.md`
+> 设计文档：`docs/superpowers/specs/2026-12-04-mobilenetv2-multitask-edge-design.md`、`docs/superpowers/specs/2026-12-09-rgb-and-underage-filter-design.md`  
+> 实施计划：`docs/superpowers/plans/2026-12-04-mobilenetv2-multitask-edge.md`、`docs/superpowers/plans/2026-12-09-rgb-and-underage-filter.md`
 
 ---
 
@@ -353,3 +353,33 @@ foreach ($t in Get-ChildItem tests\test_*.py) { & $py $t.FullName }
 2. 旧 ONNX 没有 `input_grayscale` 元数据，部署侧按 RGB 处理（保持旧行为）。
 3. 训练侧用 PIL `convert("L")`，部署侧用 `cv2.COLOR_BGR2GRAY`，系数相同，逐像素最大差 1。
 4. 已删除此前的预处理契约文件、checkpoint 口径校验、库/模型一致性检查与 `--grayscale` 参数，避免过度防御。
+
+---
+
+## 十二、切回 RGB 输入与 DMS 未成年人过滤（2026-12-09）
+
+### 任务目标
+
+1. 关闭灰度输入开关（`config.input_grayscale = False`），恢复 RGB 模式训练与评估；推理和部署脚本保持不动。
+2. 面向车载 DMS 成年人场景，在年龄/性别任务（UTK-Face 与 Adience）加载前过滤 `< 18` 岁数据，并在配置文件中提供一键开关，且 `train` / `val` / `test` 同步过滤以保证训练与评估口径一致。
+
+### 关键修改
+
+| 模块 | 文件 | 修改内容 |
+|---|---|---|
+| 训练配置 | `swinface_project/configs/config_mobilenetv2.py` | `config.input_grayscale = False`；新增 `config.filter_underage = True` 与 `config.min_age = 18`（本地 `total_step` 已调整为 `30000`） |
+| 数据集划分与加载 | `swinface_project/analysis/datasets.py` | `build_utk_split`、`UTKFaceAlignedDataset`、`build_adience_items`、`AdienceDataset` 新增 `min_age=None` 参数；过滤 `age < min_age` 样本，并在 `utk_cache.pkl` 写入及校验 `min_age` 实现缓存隔离 |
+| DataLoader 工厂 | `swinface_project/analysis/__init__.py` | `_build_edge_age_gender_datasets` 读取 `config.filter_underage` / `config.min_age`，向 `train` / `val` / `test` 同步透传 `min_age`（未配置时默认不启用，保持向后兼容） |
+| 单元测试 | `swinface_project/tests/test_config_build.py`、`test_analysis_datasets.py`、`test_adience_affectnet_datasets.py`、`test_edge_dataloaders.py` | 补充配置默认值、UTK/Adience `min_age` 边界值（18 岁保留、17/17.5 岁过滤）、缓存隔离及开关关闭回归测试 |
+
+### 验证结果
+
+- `test_config_build.py`、`test_analysis_datasets.py`、`test_adience_affectnet_datasets.py`、`test_edge_dataloaders.py`、`test_edge_grayscale_input.py`、`test_bad_image_fallback.py` 共 6 项测试全部 `PASS`（`C:\Users\admin\miniforge3\envs\insightface\python.exe`）。
+- 全分支代码审查结论：`Ready to merge: Yes`（0 Critical / 0 Important）。
+
+### 注意事项
+
+1. **缓存自动隔离**：`utk_cache.pkl` 已纳入 `min_age` 校验，切换 `filter_underage` 或修改 `min_age` 后首次启动会自动重建缓存。
+2. **RGB 向量库迁移**：推理与部署脚本未作改动；后续使用 RGB 重新训练并导出 ONNX 后，需重新生成 `faceid_db` 向量库并标定匹配阈值，切勿与旧灰度向量库混用。
+3. **Adience 区间过滤规则**：Adience 年龄区间标注按中点数值过滤（如 `(15, 20)` 中点 `17.5 < 18` 会被剔除）。
+
