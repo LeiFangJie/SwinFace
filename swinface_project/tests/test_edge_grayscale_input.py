@@ -27,7 +27,7 @@ sys.path.insert(0, REPO_ROOT)
 
 from analysis import (build_train_transform, build_expression_transform,  # noqa: E402
                       build_recognition_transform, build_val_transform,
-                      get_edge_train_dataloader)
+                      get_edge_train_dataloader, GrayscaleRandAugment)
 from eval.verification import load_pair_arrays  # noqa: E402
 from faceid_db.edge_onnx import EdgeOnnxRecognizer  # noqa: E402
 
@@ -89,6 +89,32 @@ def check_transforms():
                                    for op in builder(make_config(False)).transforms]
         assert channel_spread(rgb_output) > 0.05, (name, "关闭灰度后通道仍然相同")
     print("  transform 四条链路: PASS")
+
+
+def check_grayscale_augment():
+    """灰度增强不得含 saturation/hue，RandAugment 不得含 Color/Identity"""
+    builders = [
+        ("recognition", build_recognition_transform, False),
+        ("age_gender", build_train_transform, True),
+        ("expression", build_expression_transform, True),
+    ]
+    for name, builder, has_randaugment in builders:
+        gray_ops = builder(make_config(True)).transforms
+        jitter = next(op for op in gray_ops
+                      if isinstance(op, transforms.ColorJitter))
+        assert jitter.saturation is None and jitter.hue is None, (
+            name, jitter.saturation, jitter.hue)
+
+        if has_randaugment:
+            augmenter = next(op for op in gray_ops
+                             if isinstance(op, GrayscaleRandAugment))
+            space = augmenter._augmentation_space(11, (112, 112))
+            assert "Color" not in space and "Identity" not in space, name
+
+        rgb_jitter = next(op for op in builder(make_config(False)).transforms
+                          if isinstance(op, transforms.ColorJitter))
+        assert rgb_jitter.saturation is not None, name
+    print("  灰度增强算子: PASS")
 
 
 def check_dataloader_chain():
@@ -199,6 +225,7 @@ def check_luma_consistency():
 def main():
     print("灰度输入链路测试")
     check_transforms()
+    check_grayscale_augment()
     check_dataloader_chain()
     check_pair_arrays()
     check_onnx_blob()

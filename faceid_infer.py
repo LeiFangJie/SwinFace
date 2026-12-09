@@ -39,32 +39,22 @@ DEFAULT_DB = REPO_ROOT / "faceid_db" / "faceid_edge.db"
 DEFAULT_ONNX = (REPO_ROOT / "swinface_project" / "output" /
                 "mobilenetv2_edge" / "faceid.onnx")
 
-# 年龄回归值 → 展示区间：儿童单独细分，成人按十年分段。
-# 段边界用半开区间 [low, high)，与整数年龄的直觉一致（2.9 岁仍属于 0-2）。
-# 模型验证集 age MAE 约 5.8 岁，成人段宽小于 10 岁没有实际区分意义。
-AGE_BINS = (
-    (0.0, 3.0, "0-2"),
-    (3.0, 10.0, "3-9"),
-    (10.0, 20.0, "10-19"),
-    (20.0, 30.0, "20-29"),
-    (30.0, 40.0, "30-39"),
-    (40.0, 50.0, "40-49"),
-    (50.0, 60.0, "50-59"),
-    (60.0, float("inf"), "60+"),
-)
+# 年龄展示：在回归精确值后面附加 ±5 岁误差。
+# 实测 UTK 测试集整体 MAE 约 5.6 岁，这里只表示大致误差量级。
+AGE_DISPLAY_TOLERANCE = 5
+# 10 岁以下只显示精确值，不附加 ±5
+AGE_TOLERANCE_MIN_AGE = 10.0
 
 
 def format_age_range(age):
-    """把回归年龄包装成展示区间；异常值夹到首尾段，NaN 返回 '-'"""
+    """把回归年龄显示为「精确值±5」；10 岁以下只显示精确值，NaN 返回 '-'"""
     value = float(age)
     if not math.isfinite(value):
         return "-"
-    if value < AGE_BINS[0][0]:
-        return AGE_BINS[0][2]
-    for low, high, label in AGE_BINS:
-        if low <= value < high:
-            return label
-    return AGE_BINS[-1][2]
+    text = f"{value:.1f}"
+    if float(text) < AGE_TOLERANCE_MIN_AGE:
+        return text
+    return f"{text}±{AGE_DISPLAY_TOLERANCE}"
 
 
 def parse_args():
@@ -89,7 +79,8 @@ def parse_args():
     parser.add_argument("--min-score", type=float, default=0.5)
     parser.add_argument("--age-range", action=argparse.BooleanOptionalAction,
                         default=True,
-                        help="年龄同时显示年龄段，默认开启；--no-age-range 只显示回归值")
+                        help="年龄显示为「精确值±5」，10 岁以下只显示精确值；"
+                             "--no-age-range 全部只显示精确值")
     return parser.parse_args()
 
 
@@ -279,7 +270,7 @@ def parse_prefix_map(text):
 def face_lines(identity, score, known, age, sex, sex_prob,
                expression, expression_prob, age_range=None):
     color = GREEN if known else ORANGE
-    # 开启年龄段时只显示区间，关闭时才显示回归值，两者不同时出现
+    # 开启时显示「精确值±5」（10 岁以下只显示精确值），关闭时一律只显示精确值
     age_text = age_range if age_range is not None else f"{age:.1f}"
     lines = [
         (f"rec: {identity} {score:.3f}", color),

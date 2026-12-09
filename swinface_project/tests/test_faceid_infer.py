@@ -26,7 +26,7 @@ def test_multi_face_label_layout():
     lines = [
         ("det: face 0.800", faceid_infer.GRAY),
         ("rec: unknown 0.229", faceid_infer.ORANGE),
-        ("age: 20-29  sex: female (0.96)", faceid_infer.GRAY),
+        ("age: 20.5±5  sex: female (0.96)", faceid_infer.GRAY),
         ("expr: Happiness 0.25", faceid_infer.GRAY),
     ]
     items = [{"box": box, "lines": lines, "color": faceid_infer.ORANGE}
@@ -82,20 +82,18 @@ def main():
     assert mapping == {"02": "person_1", "03": "person_2"}, mapping
     assert faceid_infer.parse_prefix_map("") == {}
 
-    assert faceid_infer.format_age_range(2.9) == "0-2"
-    assert faceid_infer.format_age_range(3.0) == "3-9"
-    assert faceid_infer.format_age_range(9.9) == "3-9"
-    assert faceid_infer.format_age_range(20.5) == "20-29"
-    assert faceid_infer.format_age_range(59.9) == "50-59"
-    assert faceid_infer.format_age_range(60.0) == "60+"
-    assert faceid_infer.format_age_range(-1.0) == "0-2"
+    assert faceid_infer.format_age_range(2.9) == "2.9"
+    assert faceid_infer.format_age_range(9.9) == "9.9"
+    assert faceid_infer.format_age_range(10.0) == "10.0±5"
+    assert faceid_infer.format_age_range(20.5) == "20.5±5"
+    assert faceid_infer.format_age_range(-1.0) == "-1.0"
     assert faceid_infer.format_age_range(float("nan")) == "-"
 
     lines = faceid_infer.face_lines(
         "unknown", 0.4, False, 20.5, "male", 0.9, "Neutral", 0.8,
-        age_range="20-29")
+        age_range="20.5±5")
     assert len(lines) == 3 and "unknown" in lines[0][0]
-    assert lines[1][0] == "age: 20-29  sex: male (0.90)", lines[1]
+    assert lines[1][0] == "age: 20.5±5  sex: male (0.90)", lines[1]
     assert lines[2][0] == "expr: Neutral 0.80", lines[2]
 
     raw_lines = faceid_infer.face_lines(

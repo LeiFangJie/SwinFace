@@ -27,12 +27,53 @@ def _maybe_gray(operations, config):
     Grayscale(num_output_channels=3) 走 PIL 的 convert("L")（ITU-R 601-2
     亮度公式 0.299R + 0.587G + 0.114B），随后复制成 3 通道，模型输入形状
     仍是 [N, 3, H, W]，ONNX/OVM 与部署侧不需要改结构。
-    必须放在列表首位：让亮度/对比度增强直接作用在灰度图上，否则
-    saturation、hue 这类操作的结果会被后续灰度化丢弃。
+    放在首位是为了让后续所有几何/亮度增强直接作用在灰度图上；灰度下
+    saturation、hue 与 RandAugment 的 Color 恒为空操作，由
+    _build_color_jitter / GrayscaleRandAugment 负责剔除。
     """
     if getattr(config, "input_grayscale", False):
         operations.insert(0, transforms.Grayscale(num_output_channels=3))
     return operations
+
+
+def _build_color_jitter(config, brightness, contrast, saturation, hue=0.0):
+    """构建色彩抖动
+
+    灰度模式下 saturation/hue 是空操作（R=G=B 时调色、转色相都不改变像素），
+    直接省略，只保留对灰度有效的 brightness/contrast。
+    """
+    if getattr(config, "input_grayscale", False):
+        return transforms.ColorJitter(brightness=brightness, contrast=contrast)
+    return transforms.ColorJitter(brightness=brightness, contrast=contrast,
+                                  saturation=saturation, hue=hue)
+
+
+class GrayscaleRandAugment(transforms.RandAugment):
+    """灰度安全版 RandAugment
+
+    候选池里 Color 对灰度图无效、Identity 本身不做任何变换，
+    两者都会浪费算子名额，因此从候选池中移除。
+    """
+
+    def _augmentation_space(self, num_bins, image_size):
+        space = super()._augmentation_space(num_bins, image_size)
+        space.pop("Color", None)
+        space.pop("Identity", None)
+        return space
+
+
+def _build_randaugment(config):
+    """按配置构建 RandAugment；灰度模式使用 GrayscaleRandAugment"""
+    rand_ops = getattr(config, "AUG_RANDAUGMENT_OPS", 0)
+    if not rand_ops or rand_ops <= 0:
+        return None
+    augment_class = (GrayscaleRandAugment
+                     if getattr(config, "input_grayscale", False)
+                     else transforms.RandAugment)
+    return augment_class(
+        num_ops=int(rand_ops),
+        magnitude=getattr(config, "AUG_RANDAUGMENT_MAGNITUDE", 9),
+        num_magnitude_bins=getattr(config, "AUG_RANDAUGMENT_BINS", 11))
 
 
 def build_train_transform(config):
@@ -44,17 +85,13 @@ def build_train_transform(config):
         transforms.RandomAffine(degrees=10, translate=(0.05, 0.05), scale=(0.95, 1.05)),
     ]
     if color_jitter and color_jitter > 0:
-        operations.append(transforms.ColorJitter(
-            brightness=color_jitter, contrast=color_jitter,
-            saturation=color_jitter, hue=0.05))
+        operations.append(_build_color_jitter(
+            config, color_jitter, color_jitter, color_jitter, hue=0.05))
     operations.append(transforms.Resize([image_size, image_size]))
     # RandAugment 作用在 PIL 图像上，必须放在 ToTensor 之前
-    rand_ops = getattr(config, "AUG_RANDAUGMENT_OPS", 0)
-    if rand_ops and rand_ops > 0:
-        operations.append(transforms.RandAugment(
-            num_ops=int(rand_ops),
-            magnitude=getattr(config, "AUG_RANDAUGMENT_MAGNITUDE", 9),
-            num_magnitude_bins=getattr(config, "AUG_RANDAUGMENT_BINS", 11)))
+    rand_augment = _build_randaugment(config)
+    if rand_augment is not None:
+        operations.append(rand_augment)
     operations.extend([
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
@@ -85,15 +122,11 @@ def build_expression_transform(config, affine_degrees=0.0):
             degrees=float(affine_degrees),
             translate=(0.02, 0.02), scale=(0.98, 1.02)))
     if color_jitter and color_jitter > 0:
-        operations.append(transforms.ColorJitter(
-            brightness=color_jitter, contrast=color_jitter,
-            saturation=color_jitter, hue=0.05))
-    rand_ops = getattr(config, "AUG_RANDAUGMENT_OPS", 0)
-    if rand_ops and rand_ops > 0:
-        operations.append(transforms.RandAugment(
-            num_ops=int(rand_ops),
-            magnitude=getattr(config, "AUG_RANDAUGMENT_MAGNITUDE", 9),
-            num_magnitude_bins=getattr(config, "AUG_RANDAUGMENT_BINS", 11)))
+        operations.append(_build_color_jitter(
+            config, color_jitter, color_jitter, color_jitter, hue=0.05))
+    rand_augment = _build_randaugment(config)
+    if rand_augment is not None:
+        operations.append(rand_augment)
     operations.extend([
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),
@@ -115,8 +148,8 @@ def build_recognition_transform(config):
     color_jitter = getattr(config, "AUG_COLOR_JITTER", 0.15)
     operations = [transforms.RandomHorizontalFlip()]
     if color_jitter and color_jitter > 0:
-        operations.append(transforms.ColorJitter(
-            brightness=0.15, contrast=0.15, saturation=0.15))
+        operations.append(_build_color_jitter(
+            config, 0.15, 0.15, 0.15))
     operations.extend([
         transforms.Resize([image_size, image_size]),
         transforms.ToTensor(),
