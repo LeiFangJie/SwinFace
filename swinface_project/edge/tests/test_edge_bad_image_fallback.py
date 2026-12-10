@@ -50,13 +50,23 @@ def main():
             make_img(os.path.join(utk, f"{age}_0_0_{age}.jpg"), color)
         with open(os.path.join(utk, "20_0_0_20.jpg"), "wb") as f:
             f.write(b"bad")
+        # 标签只从 CSV 读取（标签与文件名无关，坏图也照样有标签）
+        utk_label_csv = os.path.join(root, "utk_labels.csv")
+        with open(utk_label_csv, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["image_path", "age", "gender"])
+            for age in range(18, 50):
+                writer.writerow([f"{age}_0_0_{age}.jpg", age, 0])
         datasets = [
             UTKFaceBinaryDataset(utk, "train", val_ratio=0.1, test_ratio=0.1,
-                                 seed=2, cache_path=os.path.join(root, "utk.pkl")),
+                                 seed=2, cache_path=os.path.join(root, "utk.pkl"),
+                                 label_file=utk_label_csv),
             UTKFaceBinaryDataset(utk, "val", val_ratio=0.1, test_ratio=0.1,
-                                 seed=2, cache_path=os.path.join(root, "utk.pkl")),
+                                 seed=2, cache_path=os.path.join(root, "utk.pkl"),
+                                 label_file=utk_label_csv),
             UTKFaceBinaryDataset(utk, "test", val_ratio=0.1, test_ratio=0.1,
-                                 seed=2, cache_path=os.path.join(root, "utk.pkl")),
+                                 seed=2, cache_path=os.path.join(root, "utk.pkl"),
+                                 label_file=utk_label_csv),
         ]
         located = False
         for ds in datasets:

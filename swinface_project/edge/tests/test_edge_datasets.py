@@ -13,6 +13,7 @@ import torch
 from edge.datasets import (
     RAFCSVDataset,
     UTKFaceBinaryDataset,
+    _read_raf_items,
     build_utk_split,
     is_in_age_buffer,
     map_age_to_group,
@@ -44,8 +45,39 @@ def test_age_mapping_and_buffer():
     assert not is_in_age_buffer(51, 1)
 
 
+def test_raf_paths_come_from_csv():
+    """RAF 图片路径只由表里的 image 文件名解析，不按 DATASET/<split>/<label>/ 拼接"""
+    root = tempfile.mkdtemp()
+    try:
+        raf = os.path.join(root, "raf")
+        make_img(os.path.join(raf, "misc", "flat_0001_aligned.jpg"))
+        make_img(os.path.join(raf, "misc", "flat_0002_aligned.jpg"))
+        with open(os.path.join(raf, "train_labels.csv"), "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["image", "label"])
+            writer.writerow(["flat_0001_aligned.jpg", 3])
+            writer.writerow(["flat_0002_aligned.jpg", 6])
+            writer.writerow(["ghost_0003_aligned.jpg", 1])  # 标签有、图片不存在
+
+        items, stats = _read_raf_items(raf, "train")
+        assert items == [("misc/flat_0001_aligned.jpg", 2), ("misc/flat_0002_aligned.jpg", 5)], items
+        assert stats == {
+            "label_rows": 3,
+            "invalid_rows": 0,
+            "missing_images": 1,
+            "ambiguous_images": 0,
+        }, stats
+
+        dataset = RAFCSVDataset(raf, "train", val_ratio=0.0,
+                                cache_path=os.path.join(root, "raf_flat.pkl"))
+        assert len(dataset) == 2 and dataset.items[0][0].startswith("misc/")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     test_age_mapping_and_buffer()
+    test_raf_paths_come_from_csv()
 
     root = tempfile.mkdtemp()
     try:
@@ -58,14 +90,27 @@ def main():
             (45, 1), (47, 1), (50, 1), (55, 1), (60, 1),  # 女 >=45 -> 1
         ]
         for i, (a, g) in enumerate(samples):
-            make_img(os.path.join(utk, "part1", f"{a}_{g}_0_{i}.jpg"))
+            # 第 4 个样本故意用不含年龄/性别的文件名，标签只能来自 CSV
+            file_name = f"misleading_{i}.jpg" if i == 3 else f"{a}_{g}_0_{i}.jpg"
+            make_img(os.path.join(utk, "part1", file_name))
         make_img(os.path.join(utk, "part1", "not_valid.jpg"))
         with open(os.path.join(utk, "part1", "23_0_0_999.jpg"), "wb") as f:
             f.write(b"not-an-image")
 
+        # 标签只从 CSV 读取（image_path 相对 utk 根目录），不再解析文件名
+        label_csv = os.path.join(root, "utk_labels.csv")
+        with open(label_csv, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["image_path", "age", "gender", "Race"])
+            for i, (a, g) in enumerate(samples):
+                file_name = f"misleading_{i}.jpg" if i == 3 else f"{a}_{g}_0_{i}.jpg"
+                writer.writerow([f"part1/{file_name}", a, g, 0])
+            writer.writerow(["part1/23_0_0_999.jpg", 23, 0, 1])
+
         cache = os.path.join(root, "utk_cache.pkl")
         sp_adult = build_utk_split(
-            utk, val_ratio=0.2, test_ratio=0.2, seed=3, cache_path=cache, min_age=18
+            utk, val_ratio=0.2, test_ratio=0.2, seed=3, cache_path=cache,
+            min_age=18, label_file=label_csv,
         )
         all_adult_raw = [
             raw_age
@@ -74,10 +119,15 @@ def main():
         ]
         assert len(all_adult_raw) == 21, len(all_adult_raw)
         assert all(age >= 18 for age in all_adult_raw), all_adult_raw
+        assert sp_adult["stats"]["label_rows"] == 24
+        assert sp_adult["stats"]["used_rows"] == 21 and sp_adult["stats"]["minors_filtered"] == 3
+        assert sp_adult["stats"]["missing_images"] == 0
+        # 文件名写的是 22 岁、CSV 写的也是 22 岁；misleading 文件名证明标签来自 CSV
+        assert 22.0 in all_adult_raw
 
-        tr = UTKFaceBinaryDataset(utk, "train", val_ratio=0.2, test_ratio=0.2, seed=3, cache_path=cache, min_age=18)
-        va = UTKFaceBinaryDataset(utk, "val", val_ratio=0.2, test_ratio=0.2, seed=3, cache_path=cache, min_age=18)
-        te = UTKFaceBinaryDataset(utk, "test", val_ratio=0.2, test_ratio=0.2, seed=3, cache_path=cache, min_age=18)
+        tr = UTKFaceBinaryDataset(utk, "train", val_ratio=0.2, test_ratio=0.2, seed=3, cache_path=cache, min_age=18, label_file=label_csv)
+        va = UTKFaceBinaryDataset(utk, "val", val_ratio=0.2, test_ratio=0.2, seed=3, cache_path=cache, min_age=18, label_file=label_csv)
+        te = UTKFaceBinaryDataset(utk, "test", val_ratio=0.2, test_ratio=0.2, seed=3, cache_path=cache, min_age=18, label_file=label_csv)
 
         img, age_group, gender, raw_age = tr[0]
         assert tuple(img.shape) == (3, 112, 112)
@@ -93,7 +143,8 @@ def main():
 
         # 缓存隔离测试：切换 min_age=None 时自动重建缓存
         sp_all = build_utk_split(
-            utk, val_ratio=0.2, test_ratio=0.2, seed=3, cache_path=cache, min_age=None
+            utk, val_ratio=0.2, test_ratio=0.2, seed=3, cache_path=cache,
+            min_age=None, label_file=label_csv,
         )
         all_raw = [
             raw_age

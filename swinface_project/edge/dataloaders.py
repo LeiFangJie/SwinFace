@@ -149,6 +149,7 @@ def _build_utk_dataset(config, split: str, transform):
         cache_path=os.path.join(config.cache_dir, "utk_cache.pkl"),
         transform=transform,
         min_age=_resolve_min_age(config),
+        label_file=getattr(config, "utk_label_file", None),
     )
 
 

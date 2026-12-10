@@ -39,6 +39,14 @@ def main():
         for i, (age, gender) in enumerate(samples):
             make_img(os.path.join(utk, "part1", f"{age}_{gender}_0_{i}.jpg"))
 
+        # 年龄/性别标签只从 CSV 读取
+        utk_label_csv = os.path.join(root, "utk_labels.csv")
+        with open(utk_label_csv, "w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow(["image_path", "age", "gender"])
+            for i, (age, gender) in enumerate(samples):
+                writer.writerow([f"part1/{age}_{gender}_0_{i}.jpg", age, gender])
+
         raf = os.path.join(root, "raf")
         os.makedirs(raf, exist_ok=True)
         for split in ["train", "test"]:
@@ -53,7 +61,7 @@ def main():
                         writer.writerow([file_name, label])
 
         cfg = edict(
-            rec=rec, utk_data=utk, raf_dir=raf, img_size=112,
+            rec=rec, utk_data=utk, utk_label_file=utk_label_csv, raf_dir=raf, img_size=112,
             recognition_bz=2, age_gender_bz=2, expression_bz=2,
             val_batch_size=4, num_workers=0, seed=2048,
             cache_dir=os.path.join(root, "cache"),

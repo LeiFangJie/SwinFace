@@ -26,6 +26,8 @@ PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__
 
 config.rec = r"E:\ov4600_models\facial-provider\archive\ms1m-arcface"
 config.utk_data = r"E:\ov4600_models\facial-provider\Facial-Profiler\data\source_data\UTK-Face_aligned_112"
+# UTK 标签文件（image_path,age,gender[,Race]），年龄/性别只从这里读，不解析文件名
+config.utk_label_file = r"E:\ov4600_models\facial-provider\Facial-Profiler\data\utk_face_labels_aligned.csv"
 config.raf_dir = r"E:\ov4600_models\facial-provider\Facial-Profiler\data\source_data\raf"
 
 config.cache_dir = os.path.join(PROJECT_DIR, "output", "dataset_cache")
