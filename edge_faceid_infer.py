@@ -10,12 +10,16 @@
     python edge_faceid_infer.py --images "D:\\某文件夹"
     python edge_faceid_infer.py --images car.jpg --out outputs
     python edge_faceid_infer.py --images test.jpg --fallback-whole
+    # 私有 imagefolder 数据集 + 标签文件：按验收口径输出指标
+    python edge_faceid_infer.py --images "D:\\私有数据集" \\
+        --age-gender-labels age_gender.csv --expression-labels expression.csv
 """
 
 import argparse
 import csv
 import json
 import math
+import os
 import random
 import sqlite3
 from pathlib import Path
@@ -25,6 +29,13 @@ import numpy as np
 from insightface.app import FaceAnalysis
 
 from edge_faceid_db.edge_onnx import EdgeOnnxRecognizer
+from swinface_project.edge.eval_labels import (
+    compute_acceptance_metrics,
+    folder_identity,
+    format_age_group_label,
+    load_age_gender_labels,
+    load_expression_labels,
+)
 
 EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 GREEN = (0, 200, 0)
@@ -41,13 +52,24 @@ DEFAULT_ONNX = (REPO_ROOT / "swinface_project" / "output" /
                 "mobilenetv2_edge" / "faceid.onnx")
 
 
-def format_age_group(age_group, age_prob=None):
-    """格式化年龄段标签（young / older）及置信度"""
+def format_age_group(age_group, age_prob=None, gender=None):
+    """格式化年龄段标签（young / older）及置信度
+
+    给出性别时按验收表格显示四类年龄段文本，例如「年轻女性[18,45)」。
+    """
     if not age_group or age_group == "-":
         return "-"
-    if age_prob is not None and math.isfinite(float(age_prob)):
-        return f"{age_group} ({float(age_prob):.2f})"
-    return str(age_group)
+    text = format_age_group_label(age_group, gender) if gender else str(age_group)
+    if text == "-":
+        text = str(age_group)
+    if age_prob is not None:
+        try:
+            prob = float(age_prob)
+        except (TypeError, ValueError):
+            prob = None
+        if prob is not None and math.isfinite(prob):
+            return f"{text} ({prob:.2f})"
+    return text
 
 
 def parse_args():
@@ -62,9 +84,12 @@ def parse_args():
     parser.add_argument("--out", default="outputs")
     parser.add_argument("--sheet", action="store_true", help="额外拼一张总览图")
     parser.add_argument("--cols", type=int, default=10)
-    parser.add_argument("--prefix-map",
-                        default="02:person_1,03:person_2,04:person_3,05:person_4,06:person_5",
-                        help="文件名前缀到身份名的映射；空字符串表示不做真值统计")
+    parser.add_argument("--age-gender-labels", default=None,
+                        help="年龄性别标签 CSV（image_path,age,gender）；"
+                             "提供后按验收口径统计 gender_acc/age_acc/age_buf_acc")
+    parser.add_argument("--expression-labels", default=None,
+                        help="表情标签 CSV（image,label，1~7）；"
+                             "提供后统计表情 acc1/acc5")
     parser.add_argument("--fallback-whole", action="store_true",
                         help="未检测到人脸时把整张图当作一张脸")
     parser.add_argument("--det-model", default="buffalo_s")
@@ -248,20 +273,24 @@ def load_db(db_path: Path):
     return names, vectors, meta
 
 
-def parse_prefix_map(text):
-    mapping = {}
-    if text:
-        for item in text.split(","):
-            if ":" in item:
-                key, value = item.split(":", 1)
-                mapping[key.strip()] = value.strip()
-    return mapping
+def image_relative_path(path: Path, image_root: Path):
+    """图片相对 imagefolder 根目录的路径；单文件输入或不在根目录下时返回 None"""
+    if not image_root.is_dir():
+        return None
+    try:
+        relative = os.path.relpath(os.path.abspath(path),
+                                   os.path.abspath(image_root))
+    except ValueError:
+        return None
+    if relative.startswith(".."):
+        return None
+    return relative.replace(os.sep, "/")
 
 
 def face_lines(identity, score, known, age_group, sex, sex_prob,
                expression, expression_prob, age_prob=None):
     color = GREEN if known else ORANGE
-    age_text = format_age_group(age_group, age_prob)
+    age_text = format_age_group(age_group, age_prob, gender=sex)
     lines = [
         (f"rec: {identity} {score:.3f}", color),
         (f"age: {age_text}  sex: {sex} ({sex_prob:.2f})", GRAY),
@@ -351,8 +380,20 @@ def main():
         raise SystemExit(f"ONNX 模型不存在: {onnx_path}")
 
     names, vectors, _ = load_db(db_path)
-    prefix_map = parse_prefix_map(args.prefix_map)
-    targets = iter_images(Path(args.images))
+    image_root = Path(args.images)
+    if (args.age_gender_labels or args.expression_labels) and not image_root.is_dir():
+        raise SystemExit("标签评估需要 --images 指向 imagefolder 根目录")
+    age_gender_labels, age_gender_stats = {}, None
+    expression_labels, expression_stats = {}, None
+    if args.age_gender_labels:
+        age_gender_labels, age_gender_stats = load_age_gender_labels(
+            args.age_gender_labels, image_root)
+        print(f"年龄性别标签匹配 {age_gender_stats['used_rows']} 条")
+    if args.expression_labels:
+        expression_labels, expression_stats = load_expression_labels(
+            args.expression_labels, image_root)
+        print(f"表情标签匹配 {expression_stats['used_rows']} 条")
+    targets = iter_images(image_root)
     if args.n and args.n < len(targets):
         targets = random.Random(args.seed).sample(targets, args.n)
 
@@ -374,7 +415,13 @@ def main():
             print(f"{path.name}  读取失败")
             continue
 
-        truth = prefix_map.get(path.name.split("-")[0]) if prefix_map else None
+        # 识别真值 = imagefolder 图片所在文件夹名，不再依赖文件名前缀映射
+        relative_path = image_relative_path(path, image_root)
+        truth = folder_identity(relative_path)
+        gt_age, gt_gender = (age_gender_labels.get(relative_path, (None, None))
+                             if relative_path else (None, None))
+        gt_expr = (expression_labels.get(relative_path)
+                   if relative_path else None)
         faces = sorted(app.get(image), key=lambda f: -float(
             (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1])))
         faces = [f for f in faces if float(f.det_score) >= args.min_score]
@@ -396,7 +443,10 @@ def main():
                   "identity": "unknown", "best_name": "-", "score": 0.0,
                   "status": "no_face", "sex": "-", "age_group": "-", "age_prob": "-",
                   "expression": "-", "expr_conf": None, "truth": truth or "-",
-                  "genuine": None, "impostor": None, "face_count": len(face_items)}
+                  "genuine": None, "impostor": None, "face_count": len(face_items),
+                  "rel": relative_path, "gt_age": gt_age, "gt_gender": gt_gender,
+                  "gt_expr": gt_expr, "pred_expr_index": None,
+                  "pred_expr_top5": None}
 
         if not face_items:
             print(f"{path.name:<36} truth={truth or '-':<8} 没检测到人脸")
@@ -423,7 +473,9 @@ def main():
                                "score": score, "known": known, "result": result,
                                "genuine": genuine, "impostor": impostor,
                                "keypoints": keypoints, "age_group": age_group,
-                               "age_prob": age_prob}
+                               "age_prob": age_prob,
+                               "expr_index": result["expression_index"],
+                               "expr_top5": result["expression_top5_index"]}
 
                 lines = face_lines(best if known else "unknown", score, known,
                                    age_group, result["gender"],
@@ -454,8 +506,11 @@ def main():
                     age_prob=f"{primary['age_prob']:.4f}",
                     expression=primary["result"]["expression"],
                     expr_conf=primary["result"]["expression_prob"],
-                    genuine=primary["genuine"], impostor=primary["impostor"])
-                age_text = format_age_group(record["age_group"], primary["age_prob"])
+                    genuine=primary["genuine"], impostor=primary["impostor"],
+                    pred_expr_index=primary["expr_index"],
+                    pred_expr_top5=primary["expr_top5"])
+                age_text = format_age_group(record["age_group"], primary["age_prob"],
+                                            record["sex"])
                 print(f"{path.name:<36} truth={truth or '-':<8} face{len(face_items)}  "
                       f"det={record['det']:.3f}  {record['best_name']}  "
                       f"{record['score']:.3f}  {record['sex']} {age_text}  "
@@ -484,6 +539,21 @@ def main():
 
     metrics = metrics_block(records, args.threshold, "edge_mobilenetv2_onnx",
                             db_path, Path(args.images), len(names))
+    if age_gender_stats is not None or expression_stats is not None:
+        acceptance = compute_acceptance_metrics(records)
+        acceptance["label_stats"] = {
+            "age_gender": age_gender_stats,
+            "expression": expression_stats,
+            "unmatched_age_gender": (
+                sum(1 for record in records
+                    if record["status"] != "no_face" and record["gt_age"] is None)
+                if age_gender_stats is not None else None),
+            "unmatched_expression": (
+                sum(1 for record in records
+                    if record["status"] != "no_face" and record["gt_expr"] is None)
+                if expression_stats is not None else None),
+        }
+        metrics["acceptance"] = acceptance
     with open(out_dir / "metrics.json", "w", encoding="utf-8") as f:
         json.dump(metrics, f, ensure_ascii=False, indent=2)
 
@@ -517,7 +587,7 @@ def main():
                         cv2.FONT_HERSHEY_SIMPLEX, 0.66, GRAY, 2, cv2.LINE_AA)
             cv2.putText(sheet, f"rec: {r['identity']} {r['score']:.3f}", (x0, y0 + 70),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.72, color, 2, cv2.LINE_AA)
-            age_text = r["age_group"]
+            age_text = format_age_group(r["age_group"], None, r["sex"])
             cv2.putText(sheet, f"age: {age_text}  sex: {r['sex']}", (x0, y0 + 112),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.66, GRAY, 2, cv2.LINE_AA)
             cv2.putText(sheet, f"expr: {r['expression']} "
@@ -547,6 +617,21 @@ def main():
               f"FNIR(system) {fnir_system_text}   "
               f"FNIR@{args.threshold:.2f} {fnir_text}   FDIR(proxy) {fdir_text}   "
               f"EER {eer_text}")
+    acceptance = metrics.get("acceptance")
+    if acceptance:
+        def format_metric(value):
+            return "-" if value is None else f"{value:.4f}"
+
+        kpi = acceptance["kpi"]
+        flags = (f"[识别{'OK' if kpi['rec_pass'] else 'NO'} "
+                 f"性别{'OK' if kpi['gender_pass'] else 'NO'} "
+                 f"年龄{'OK' if kpi['age_pass'] else 'NO'}]")
+        print(f"验收: rec_tar@1e-3 {format_metric(acceptance['rec_tar_far_1e-3'])}   "
+              f"gender_acc {format_metric(acceptance['gender_acc'])}   "
+              f"age_acc {format_metric(acceptance['age_acc'])}   "
+              f"age_buf_acc {format_metric(acceptance['age_buf_acc'])}   "
+              f"expr_acc1 {format_metric(acceptance['expr_acc1'])}   "
+              f"expr_acc5 {format_metric(acceptance['expr_acc5'])}   {flags}")
     print(f"标注图 -> {annotated_dir.resolve()}")
     if args.sheet:
         print(f"总览   -> {(out_dir / 'contact_sheet.jpg').resolve()}")

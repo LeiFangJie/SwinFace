@@ -104,10 +104,10 @@ class EdgeOnnxRecognizer:
             age_prob = 1.0
 
         expression_probs = softmax(outputs[3])
-        expression_order = np.argsort(expression_probs)[::-1][:3]
+        expression_order = np.argsort(expression_probs)[::-1]
         expression_top3 = [
             (EXPRESSION_NAMES[int(i)], float(expression_probs[int(i)]))
-            for i in expression_order
+            for i in expression_order[:3]
         ]
 
         return {
@@ -119,5 +119,8 @@ class EdgeOnnxRecognizer:
             "gender_prob": float(gender_probs[gender_index]),
             "expression": EXPRESSION_NAMES[int(expression_order[0])],
             "expression_prob": float(expression_probs[int(expression_order[0])]),
+            "expression_index": int(expression_order[0]),
             "expression_top3": expression_top3,
+            # 供评估口径计算 top-5 准确率
+            "expression_top5_index": [int(i) for i in expression_order[:5]],
         }

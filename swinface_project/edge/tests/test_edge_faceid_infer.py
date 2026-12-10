@@ -2,6 +2,7 @@
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -100,6 +101,8 @@ def test_edge_onnx_age_threshold():
     res_bias = rec.analyze_from_crop(crop)
     assert res_bias["age_group"] == "young", res_bias
     assert abs(res_bias["age_older_prob"] - 0.52) < 1e-4, res_bias
+    assert res_bias["expression_index"] == 6, res_bias
+    assert res_bias["expression_top5_index"][0] == 6, res_bias
 
     rec.age_older_threshold = 0.50
     res_strict = rec.analyze_from_crop(crop)
@@ -107,24 +110,36 @@ def test_edge_onnx_age_threshold():
 
 
 def main():
-    mapping = faceid_infer.parse_prefix_map("02:person_1,03:person_2")
-    assert mapping == {"02": "person_1", "03": "person_2"}, mapping
-    assert faceid_infer.parse_prefix_map("") == {}
+    assert faceid_infer.folder_identity("Alice/a.jpg") == "Alice"
+    assert faceid_infer.folder_identity("a.jpg") is None
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        root = Path(temp_dir)
+        (root / "Alice").mkdir()
+        image_path = root / "Alice" / "a.jpg"
+        image_path.write_bytes(b"x")
+        assert (faceid_infer.image_relative_path(image_path, root)
+                == "Alice/a.jpg")
+        assert faceid_infer.image_relative_path(image_path, root / "missing") is None
 
     assert faceid_infer.format_age_group("young", 0.923) == "young (0.92)"
     assert faceid_infer.format_age_group("older") == "older"
     assert faceid_infer.format_age_group("-") == "-"
+    assert (faceid_infer.format_age_group("young", 0.923, "male")
+            == "年轻男性[18,35) (0.92)")
+    assert (faceid_infer.format_age_group("older", None, "female")
+            == "中老年女性[45+]")
 
     lines = faceid_infer.face_lines(
         "unknown", 0.4, False, "young", "male", 0.9, "Neutral", 0.8,
         age_prob=0.92)
     assert len(lines) == 3 and "unknown" in lines[0][0]
-    assert lines[1][0] == "age: young (0.92)  sex: male (0.90)", lines[1]
+    assert lines[1][0] == "age: 年轻男性[18,35) (0.92)  sex: male (0.90)", lines[1]
     assert lines[2][0] == "expr: Neutral 0.80", lines[2]
 
     raw_lines = faceid_infer.face_lines(
         "unknown", 0.4, False, "older", "male", 0.9, "Neutral", 0.8)
-    assert raw_lines[1][0] == "age: older  sex: male (0.90)", raw_lines[1]
+    assert raw_lines[1][0] == "age: 中老年男性[35+]  sex: male (0.90)", raw_lines[1]
 
     records = [
         {"truth": "person_1", "status": "known", "best_name": "person_1",

@@ -1,7 +1,7 @@
 # SUMMARY — 边缘端四任务人脸模型（SwinFace 轻量化改造）
 
 > 分支 `feature/edge-mobilenetv2-4task`（基于 `main`，未合并、未推送）
-> 最后更新：2026-12-10 · 新增 eval-only test 集可视化 · 测试 18/18
+> 最后更新：2026-12-10 · 推理端新增验收指标与私有数据集标签解析 · 测试 19/19
 > 本文是**当前实现的唯一权威说明**。`docs/superpowers/` 下的 4 篇设计/计划文档是历史记录，命令与文件名已过期。
 
 ## 1. 目标与硬指标
@@ -28,11 +28,11 @@
 
 | 维度 | 状态 |
 |---|---|
-| 代码结构 | ✅ 已重构为 `swinface_project/edge/` 单包，18/18 测试通过，已提交 |
+| 代码结构 | ✅ 已重构为 `swinface_project/edge/` 单包，19/19 测试通过，已提交 |
 | 模型 | ✅ MobileNetV2 版 4,271,243 参数 / ONNX 16.17MB / opset9 校验通过 |
 | 训练 | ⚠️ **新口径（年龄段二分类 + UTK/RAF）尚未训练**；只有旧口径（年龄回归 + Adience/AffectNet）的两轮基线留档 |
 | 部署 | ⚠️ 路径与元数据已统一，但向量库与阈值仍基于旧 embedding，未在新模型上重建/标定 |
-| 待决策 | ① 识别按 1:1 验证对还是 1:N 检索验收 ② 表情头是否保留 ③ 是否清理 15.1GB 旧 checkpoint |
+| 待决策 | ① 训练侧验收保持 1:1 验证对还是切 1:N 检索（推理端已提供 1:N 口径） ② 表情头是否保留 ③ 是否清理 15.1GB 旧 checkpoint |
 
 ## 3. 网络结构（`swinface_project/edge/model.py`）
 
@@ -73,7 +73,7 @@ input 112×112
 
 | 函数 | 输入 → 输出 | 说明 |
 |---|---|---|
-| `_parse_utk_filename` | 文件名 → (连续年龄 float, 性别) | 性别 0=男 / 1=女 |
+| `_read_utk_label_rows` | 标签文件行 → (图片路径, 连续年龄, 性别) | 年龄/性别只从 CSV 读取，不解析文件名；性别 0=男 / 1=女 |
 | `map_age_to_group` | (age, gender) → 0/1 | 男 `<35` → 0，女 `<45` → 0，其余 1；**连续值直接比较，不做区间枚举** |
 | `is_in_age_buffer` | (age, gender) → bool | 男 [30,40)、女 [40,50)；**仅评估用**，训练标签不受影响 |
 
@@ -124,6 +124,7 @@ input 112×112
 - `age_buf_acc` 的缓冲样本占比实测：train 28.8%（4,510/15,677）、val 28.1%（548/1,949）、test 29.5%（575/1,949）。其中约 3/4 本来就能判对，所以 `age_buf_acc` 相对 `age_acc` 只高 6.6~7.5 个百分点（val 0.9590 vs 0.8912；test 0.9651 vs 0.8902）；对外引用要同时给 strict 值。
 - 评估阈值 `eval_age_older_threshold=0.50` 与部署阈值 `age_older_threshold=0.55` 不同：前者用于 KPI 对齐，后者按"偏年轻靠拢"放宽。
 - `--eval-only` 结束后自动可视化（`edge/visualize.py`）：从 UTK test / RAF test / MS1M test 对中各**随机抽 16 个样本**逐张预测，画成三张拼图——人脸年龄段+性别、表情、识别对余弦——保存到 `output/mobilenetv2_edge/vis_test/` 并弹窗，按任意键切换；每次运行重新抽样，终端日志会打印本次下标；三段循环带 tqdm 进度条。年龄段显示的是**所预测类别**的概率（预测 young 时显示 1−P(older)），不是固定 P(older)。
+- **推理端验收口径**（`edge_faceid_infer.py` + `edge/eval_labels.py`）：传入 `--age-gender-labels`（`image_path,age,gender`）和/或 `--expression-labels`（`image,label`，1~7）后，`metrics.json` 新增 `acceptance` 段，按本节的同一套公式输出 `rec_tar_far_1e-3`（1:N 与库比对）、`gender_acc`、`age_acc`、`age_buf_acc`、`expr_acc1/acc5` 与 KPI 判断；不传标签则保持原有识别指标。识别真值由 imagefolder 图片所在文件夹名动态解析，`--prefix-map` 已移除。
 
 ## 7. 导出与 OVM 合规（`swinface_project/edge/export_onnx.py`）
 
@@ -139,7 +140,7 @@ input 112×112
 | `edge_faceid_db/edge_onnx.py` | ONNX 推理封装：相似度只用 embedding；兼容 2 维年龄段输出与旧 1 维回归；读元数据决定灰度与阈值 |
 | `edge_faceid_db/edge_build_db.py` | insightface `buffalo_s` 检测 + 5 点对齐 → 建 SQLite 库；meta 的 `model` 由 ONNX 输出目录名派生 |
 | `edge_faceid_db/edge_faceid.db` | 现有 120 条向量（5 人 × 24 张 NIR），**旧模型产物，必需重建** |
-| `edge_faceid_infer.py` | 1:N 检索 + 可视化（多人按列布局、自适应字号）+ CSV/metrics.json/contact sheet；年龄段显示而非回归值 |
+| `edge_faceid_infer.py` | 1:N 检索 + 可视化（多人按列布局、自适应字号）+ CSV/metrics.json/contact sheet；识别真值由 imagefolder 文件夹名解析；可选标签 CSV 输出验收指标；年龄按表格四类文本显示 |
 
 **迁移顺序（换模型必做）**：重训 → `export_onnx.py` 导出 → `edge_build_db.py --reset` 重建库 → 在新 embedding 分布上重新标定阈值。不同口径的向量空间不可混用。
 
@@ -157,10 +158,10 @@ SwinFace/
    ├─ configs/                 base.py（原版）+ edge_mobilenetv2.py（默认）+ edge_resnet34.py（EXPERIMENTAL）
    ├─ edge/                    本项目的唯一代码包
    │   ├─ backbones.py model.py classifier.py
-   │   ├─ datasets.py dataloaders.py evaluate.py
+   │   ├─ datasets.py dataloaders.py evaluate.py eval_labels.py
    │   ├─ visualize.py（eval-only 拼图）
    │   ├─ train.py export_onnx.py
-   │   └─ tests/               18 个 test_edge_*.py
+   │   └─ tests/               19 个 test_edge_*.py
    ├─ analysis/ backbones/ eval/ utils/ dataset.py model.py ...   原版 SwinFace，保持原名不改
    └─ output/                  dataset_cache / mobilenetv2_edge / 两个旧基线目录
 ```
@@ -184,6 +185,8 @@ foreach ($t in Get-ChildItem edge\tests\test_*.py) { & $py $t.FullName }   # 全
 # 以下在仓库根目录执行
 & $py edge_faceid_db\edge_build_db.py --data-dir "D:\...\recognition_test_data" --reset
 & $py edge_faceid_infer.py --images "D:\...\images" --n 100 --out outputs\faceid_edge --sheet
+& $py edge_faceid_infer.py --images "D:\...\私有数据集" `
+      --age-gender-labels "D:\...\age_gender.csv" --expression-labels "D:\...\expression.csv"
 ```
 
 ## 11. 已知问题与待办
@@ -192,7 +195,7 @@ foreach ($t in Get-ChildItem edge\tests\test_*.py) { & $py $t.FullName }   # 全
 |---|---|---|
 | 1 | 新口径模型**从未训练**，无任何指标 | 训练 20,000 步后按第 6 节口径评估，再谈是否达标 |
 | 2 | 表情 43.5 遍（RAF-only），识别仅 1.94 遍 | 已压到常规区间；若验证集显示表情仍过拟合，再把 `expression_bz` 降到 16 |
-| 3 | 识别验收口径未定：代码是 1:1 验证对，需求是 1:N 检索 | 需用户拍板是否建 1:N 验收集 |
+| 3 | 训练侧识别验收仍为 1:1 验证对，需求是 1:N 检索 | 推理端 `edge_faceid_infer.py` 已提供 1:N 与库比对的 TAR@FAR；训练侧是否切换待定 |
 | 4 | 3,000 对的统计功效不足以"证明" 99.9% | 扩到 ≥3,400 对或改为 1:N 全库检索 |
 | 5 | `age_buf_acc` 含 18.7% 送分样本 | 报告时区分缓冲/非缓冲 |
 | 6 | 女 × older 仅 1,708 张 | 观察该格混淆矩阵，必要时重采样 |
@@ -203,6 +206,6 @@ foreach ($t in Get-ChildItem edge\tests\test_*.py) { & $py $t.FullName }   # 全
 
 ## 12. 变更轨迹（一句话版）
 
-2026-12-04 首版四任务 MobileNetV2（含 Adience/AffectNet、年龄回归） → 12-07 25,000 步重训（表情 50:50 采样、评估口径修正） → 12-08 灰度输入开关（后废弃） → 12-09 切回 RGB + 过滤 `<18` 岁 → 12-09 年龄改按性别分段的二分类、数据集收敛为 UTK+RAF、新增全局 TAR@FAR 与 KPI 门禁、代码重排为 `edge` 包 → 12-10 `--eval-only` 增加 test 集三张预测拼图（随机抽样、tqdm、弹窗）。
+2026-12-04 首版四任务 MobileNetV2（含 Adience/AffectNet、年龄回归） → 12-07 25,000 步重训（表情 50:50 采样、评估口径修正） → 12-08 灰度输入开关（后废弃） → 12-09 切回 RGB + 过滤 `<18` 岁 → 12-09 年龄改按性别分段的二分类、数据集收敛为 UTK+RAF、新增全局 TAR@FAR 与 KPI 门禁、代码重排为 `edge` 包 → 12-10 `--eval-only` 增加 test 集三张预测拼图（随机抽样、tqdm、弹窗） → 12-10 推理端新增私有数据集验收指标（1:N TAR@FAR、性别/年龄/表情 acc）、标签解析模块 `eval_labels.py`，识别真值改为 imagefolder 文件夹名并移除 `--prefix-map`。
 
 旧口径最好的一次结果（仅供对照，不可与当前配置混用）：test rec 0.9317 / age_mae 6.03 / gender 0.9105 / expr 0.7391（RAF 0.8686 / AffectNet 0.6095）/ score 0.8423，baseline 0.8323。
