@@ -34,7 +34,7 @@ def _check_common_cfg(cfg):
 def main():
     for name, expected_net, expected_total, expected_bz in (
         ("configs/edge_resnet34", "edge_resnet34", 35000, 112),
-        ("configs/edge_mobilenetv2", "mobilenetv2", 30000, 140),
+        ("configs/edge_mobilenetv2", "mobilenetv2", 20000, 128),
     ):
         cfg = get_config(name)
         assert cfg.network == expected_net

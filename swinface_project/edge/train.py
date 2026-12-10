@@ -37,6 +37,7 @@ from edge.evaluate import (
     evaluate_utk_face,
 )
 from edge.classifier import MarginSoftmaxHead
+from edge.visualize import visualize_test_predictions
 from eval.verification import load_pair_arrays
 from losses import CombinedMarginLoss
 from lr_scheduler import build_scheduler
@@ -668,6 +669,7 @@ def run_eval_only(args, cfg, device):
         device,
     )
     logging.info("最终测试集结果 @ %s | %s", weight_path, format_metrics(metrics))
+    visualize_test_predictions(model, cfg, data, device)
 
 
 def main(args):

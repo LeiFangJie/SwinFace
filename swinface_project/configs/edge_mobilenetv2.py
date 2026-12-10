@@ -12,7 +12,7 @@ from easydict import EasyDict as edict
 
 config = edict()
 
-PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # swinface_project/
 
 # 数据路径
 config.rec = r"E:\ov4600_models\facial-provider\archive\ms1m-arcface"
@@ -38,8 +38,8 @@ config.filter_underage = True
 config.min_age = 18
 config.rec_max_images_per_id = 10
 config.recognition_bz = 80
-config.age_gender_bz = 20
-config.expression_bz = 40
+config.age_gender_bz = 24
+config.expression_bz = 24
 config.val_batch_size = 128
 config.num_workers = 2
 config.recognition_num_workers = 0
@@ -54,8 +54,8 @@ config.utk_test_ratio = 0.1
 config.raf_val_ratio = 0.1
 
 # 训练步数
-config.total_step = 30000
-config.warmup_step = 1250
+config.total_step = 20000
+config.warmup_step = 1700
 config.log_every_steps = 200
 config.eval_every_steps = 2000
 config.save_every_steps = 2000

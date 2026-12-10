@@ -1,7 +1,7 @@
 # SUMMARY — 边缘端四任务人脸模型（SwinFace 轻量化改造）
 
 > 分支 `feature/edge-mobilenetv2-4task`（基于 `main`，未合并、未推送）
-> 最后更新：2026-12-09 · 对应提交 `4b825c0`（结构重构）· 测试 18/18
+> 最后更新：2026-12-10 · 新增 eval-only test 集可视化 · 测试 18/18
 > 本文是**当前实现的唯一权威说明**。`docs/superpowers/` 下的 4 篇设计/计划文档是历史记录，命令与文件名已过期。
 
 ## 1. 目标与硬指标
@@ -85,10 +85,10 @@ input 112×112
 
 | 项目 | 值 |
 |---|---|
-| 总 batch | 140 = 识别 80 + 年龄/性别 20 + 表情 40 |
+| 总 batch | 128 = 识别 80 + 年龄/性别 24 + 表情 24 |
 | 优化器 | AdamW，lr 1e-3，wd 3e-4，backbone ×0.5，warmup_lr 1e-6，min_lr 1e-5 |
-| 调度 | 余弦 + 线性 warmup 1,250 步 |
-| 步数 | `total_step=30,000`；log 200步 / eval 2,000步 / save 2,000步 |
+| 调度 | 余弦 + 线性 warmup 1,700 步 |
+| 步数 | `total_step=20,000`；log 200步 / eval 2,000步 / save 2,000步 |
 | 精度 | FP16（`torch.amp`），FP32 主干权重副本用于导出 |
 | 识别损失 | CosFace `s=64, m=(1.0, 0.0, 0.4)` |
 | 属性损失 | 年龄段 / 性别 CE(label_smoothing 0.05)，表情 CE(0.1)（focal 开关默认关） |
@@ -96,17 +96,17 @@ input 112×112
 | 选型分数 | `0.40·rec_tar_far_global + 0.25·gender_acc + 0.20·age_buf_acc + 0.15·raf_acc1`（只用于选 checkpoint） |
 | 增强 | ColorJitter 0.4、RandAugment(2 ops, mag 9, 11 bins)、RandomErasing 0.25、bicubic |
 
-**数据淹没（按当前规模与 30,000 步）**：
+**数据淹没（按当前规模与 20,000 步）**：
 
-| 任务 | 每步 | 每遍步数 | 30,000 步对应遍数 |
+| 任务 | 每步 | 每遍步数 | 20,000 步对应遍数 |
 |---|---|---|---|
-| 识别 | 80 | 10,331 | 2.9 |
-| 年龄/性别 | 20 | 784 | 38.3 |
-| 表情 | 40 | 276 | **108.6** |
+| 识别 | 80 | 10,331 | 1.94 |
+| 年龄/性别 | 24 | 653 | 30.6 |
+| 表情 | 24 | 460 | **43.5** |
 
-表情只保留 RAF 后，30,000 步等于把 1.1 万张图看 100 多遍——这是当前配置最需要盯的过拟合风险（另一个选择是把 `total_step` 下调或提高表情 batch）。
+步数由两个约束夹出来：识别需要 ≥1.9 遍（160 万张，约为旧基线 200 万张的 80%），表情不超过 45 遍（RAF 11k 张、常规 30~50 epoch 区间），同时 `total_step` 不能压到识别欠拟合。表情集是短板但**不额外占时间**（三任务共享一个 step），过拟合由每 2,000 步验证 + best_model 选型兜住。
 
-**显存与速度**（8GB 卡）：总 batch 140 峰值约 7GB、0.7~1.2 秒/步；总 batch >~160 会退化到系统内存（batch 320 时峰值 13.7GB、约 24 秒/步）。验证约 60~120 秒，最终 test 约 145 秒；每次验证前清梯度 + `empty_cache()`，否则第二次验证会从 68 秒劣化到 11 分钟。识别集 `num_workers=0`（MS1M 索引数百万路径，spawn 子进程会爆内存），其余 2 个 worker。
+**显存与速度**（8GB 卡）：总 batch 128 峰值约 6.5GB、0.7~1.2 秒/步；总 batch >~160 会退化到系统内存（batch 320 时峰值 13.7GB、约 24 秒/步）。验证约 60~120 秒，最终 test 约 145 秒；每次验证前清梯度 + `empty_cache()`，否则第二次验证会从 68 秒劣化到 11 分钟。识别集 `num_workers=0`（MS1M 索引数百万路径，spawn 子进程会爆内存），其余 2 个 worker。
 
 ## 6. 评估（`swinface_project/edge/evaluate.py`）
 
@@ -117,12 +117,13 @@ input 112×112
 | `gender_acc` | UTK test 1,949 张 | `> 0.95` |
 | `age_acc` | `P(older) ≥ 0.50` 与标签比对 | 报告项 |
 | `age_buf_acc` | 缓冲样本直接判对，其余按 `age_acc` | `≥ 0.90`（写进选型分数） |
-| `raf_acc1` | RAF 官方 test 3,068 张 | — |
+| `raf_acc1` | RAF 官方 test 3,068 张 | `≥ 0.80`（软门禁，不计入 `all_pass`） |
 
 - 训练用 val 选型，`--eval-only` 才用 test；两者走同一个 `evaluate_all`，指标实现唯一。
 - **统计功效提示**：3,000 对、零错误时，FAR 的 95% 上界是 **0.00123**，已跨过 0.1% 门槛；要真正"证明"99.9%@0.1%，需要 **≥3,400 正 + ≥3,400 负且零错误**。所以现状只能报点估计，不能报置信达标。
-- `age_buf_acc` 有 18.7% 的样本是"缓冲区无条件送分"，对外引用 90% 时要同时说明非缓冲部分的实际准确率。
+- `age_buf_acc` 的缓冲样本占比实测：train 28.8%（4,510/15,677）、val 28.1%（548/1,949）、test 29.5%（575/1,949）。其中约 3/4 本来就能判对，所以 `age_buf_acc` 相对 `age_acc` 只高 6.6~7.5 个百分点（val 0.9590 vs 0.8912；test 0.9651 vs 0.8902）；对外引用要同时给 strict 值。
 - 评估阈值 `eval_age_older_threshold=0.50` 与部署阈值 `age_older_threshold=0.55` 不同：前者用于 KPI 对齐，后者按"偏年轻靠拢"放宽。
+- `--eval-only` 结束后自动可视化（`edge/visualize.py`）：从 UTK test / RAF test / MS1M test 对中各**随机抽 16 个样本**逐张预测，画成三张拼图——人脸年龄段+性别、表情、识别对余弦——保存到 `output/mobilenetv2_edge/vis_test/` 并弹窗，按任意键切换；每次运行重新抽样，终端日志会打印本次下标；三段循环带 tqdm 进度条。年龄段显示的是**所预测类别**的概率（预测 young 时显示 1−P(older)），不是固定 P(older)。
 
 ## 7. 导出与 OVM 合规（`swinface_project/edge/export_onnx.py`）
 
@@ -157,6 +158,7 @@ SwinFace/
    ├─ edge/                    本项目的唯一代码包
    │   ├─ backbones.py model.py classifier.py
    │   ├─ datasets.py dataloaders.py evaluate.py
+   │   ├─ visualize.py（eval-only 拼图）
    │   ├─ train.py export_onnx.py
    │   └─ tests/               18 个 test_edge_*.py
    ├─ analysis/ backbones/ eval/ utils/ dataset.py model.py ...   原版 SwinFace，保持原名不改
@@ -171,10 +173,10 @@ SwinFace/
 $py = "C:\Users\admin\miniforge3\envs\insightface\python.exe"   # 不要用 py 启动器
 
 # 以下在 swinface_project\ 内执行
-& $py edge\train.py --config configs/edge_mobilenetv2              # 训练
-& $py edge\train.py --config configs/edge_mobilenetv2 --max-steps 10   # 冒烟
-& $py edge\train.py --config configs/edge_mobilenetv2 --resume     # 续训
-& $py edge\train.py --config configs/edge_mobilenetv2 --eval-only  # 只评估（test 划分）
+& $py edge\train.py configs/edge_mobilenetv2              # 训练
+& $py edge\train.py configs/edge_mobilenetv2 --max-steps 10   # 冒烟
+& $py edge\train.py configs/edge_mobilenetv2 --resume     # 续训
+& $py edge\train.py configs/edge_mobilenetv2 --eval-only  # 只评估（test）+弹三张预测图
 & $py edge\export_onnx.py --config configs/edge_mobilenetv2 `
       --weight output\mobilenetv2_edge\best_model.pt --output output\mobilenetv2_edge\faceid.onnx
 foreach ($t in Get-ChildItem edge\tests\test_*.py) { & $py $t.FullName }   # 全部测试
@@ -188,8 +190,8 @@ foreach ($t in Get-ChildItem edge\tests\test_*.py) { & $py $t.FullName }   # 全
 
 | # | 问题 | 影响 / 下一步 |
 |---|---|---|
-| 1 | 新口径模型**从未训练**，无任何指标 | 训练 30,000 步后按第 6 节口径评估，再谈是否达标 |
-| 2 | 表情 30,000 步 ≈ 108 遍（只剩 RAF） | 提高 `expression_bz` 或下调 `total_step`，否则易过拟合 |
+| 1 | 新口径模型**从未训练**，无任何指标 | 训练 20,000 步后按第 6 节口径评估，再谈是否达标 |
+| 2 | 表情 43.5 遍（RAF-only），识别仅 1.94 遍 | 已压到常规区间；若验证集显示表情仍过拟合，再把 `expression_bz` 降到 16 |
 | 3 | 识别验收口径未定：代码是 1:1 验证对，需求是 1:N 检索 | 需用户拍板是否建 1:N 验收集 |
 | 4 | 3,000 对的统计功效不足以"证明" 99.9% | 扩到 ≥3,400 对或改为 1:N 全库检索 |
 | 5 | `age_buf_acc` 含 18.7% 送分样本 | 报告时区分缓冲/非缓冲 |
@@ -201,6 +203,6 @@ foreach ($t in Get-ChildItem edge\tests\test_*.py) { & $py $t.FullName }   # 全
 
 ## 12. 变更轨迹（一句话版）
 
-2026-12-04 首版四任务 MobileNetV2（含 Adience/AffectNet、年龄回归） → 12-07 25,000 步重训（表情 50:50 采样、评估口径修正） → 12-08 灰度输入开关（后废弃） → 12-09 切回 RGB + 过滤 `<18` 岁 → 12-09 年龄改按性别分段的二分类、数据集收敛为 UTK+RAF、新增全局 TAR@FAR 与 KPI 门禁、代码重排为 `edge` 包。
+2026-12-04 首版四任务 MobileNetV2（含 Adience/AffectNet、年龄回归） → 12-07 25,000 步重训（表情 50:50 采样、评估口径修正） → 12-08 灰度输入开关（后废弃） → 12-09 切回 RGB + 过滤 `<18` 岁 → 12-09 年龄改按性别分段的二分类、数据集收敛为 UTK+RAF、新增全局 TAR@FAR 与 KPI 门禁、代码重排为 `edge` 包 → 12-10 `--eval-only` 增加 test 集三张预测拼图（随机抽样、tqdm、弹窗）。
 
 旧口径最好的一次结果（仅供对照，不可与当前配置混用）：test rec 0.9317 / age_mae 6.03 / gender 0.9105 / expr 0.7391（RAF 0.8686 / AffectNet 0.6095）/ score 0.8423，baseline 0.8323。
