@@ -132,9 +132,8 @@ def test_acceptance_metrics():
     assert metrics["age_buf_acc"] == 1.0, metrics  # 38 落在 [30,40] 缓冲
     assert metrics["expr_acc1"] == 0.5, metrics    # 样本 1 对，样本 2 错
     assert metrics["expr_acc5"] == 1.0, metrics    # 样本 2 的 6 在 top5
-    assert metrics["rec_tar_far_1e-3"] == 1.0, metrics
-    assert metrics["rec_impostor_count"] == 2, metrics
-    assert metrics["rec_far_resolution"] == 0.5, metrics
+    assert metrics["rec_impostor_count"] == 0, metrics
+    assert metrics["rec_far_resolution"] is None, metrics
     assert metrics["kpi"]["gender_pass"] and metrics["kpi"]["age_pass"], metrics
 
 
@@ -159,25 +158,37 @@ def test_acceptance_metrics_real_record_shape():
     assert metrics["gender_count"] == 2 and metrics["age_count"] == 2, metrics
 
 
-def test_tar_uses_top1():
-    """错排到异身份的 probe 记为未命中，TAR 与 rank-1 识别率一致"""
+def test_tar_uses_rank1():
+    """异身份次高分不应污染 FAR；未入库 probe 提供冒认样本"""
     samples = []
-    for index in range(1001):
-        swapped = index == 0
+    # 110 个 top-1 正确的库内 probe，其中 10 个异身份次高分高达 0.98
+    for index in range(110):
+        high = index >= 100
         samples.append({
             "truth": "Alice", "status": "known",
-            "genuine": 0.90,
-            "impostor": 0.95 if swapped else 0.10,
-            "best_name": "Bob" if swapped else "Alice",
-            "score": 0.95 if swapped else 0.90,
+            "genuine": 0.99 if high else 0.60,
+            "impostor": 0.98 if high else 0.55,
+            "best_name": "Alice", "score": 0.99 if high else 0.60,
             "gt_age": 30.0, "gt_gender": 0, "gt_expr": 3,
             "sex": "male", "age_group": "young",
             "pred_gender": "male", "pred_age_group": "young",
             "pred_expr_index": 3, "pred_expr_top5": [3, 0, 1, 2, 4],
         })
+    # 1000 个身份未入库的 probe，作为陌生冒认样本
+    for _ in range(1000):
+        samples.append({
+            "truth": "Zed", "status": "unknown",
+            "genuine": None, "impostor": None,
+            "best_name": "Alice", "score": 0.20,
+            "gt_age": None, "gt_gender": None, "gt_expr": None,
+            "sex": "-", "age_group": "-",
+            "pred_gender": "-", "pred_age_group": "-",
+            "pred_expr_index": None, "pred_expr_top5": None,
+        })
     metrics = compute_acceptance_metrics(samples)
-    assert metrics["rec_probe_count"] == 1001, metrics
-    assert abs(metrics["rec_tar_far_1e-3"] - 1000 / 1001) < 1e-9, metrics
+    assert metrics["rec_probe_count"] == 1110, metrics
+    assert metrics["rec_impostor_count"] == 1000, metrics
+    assert metrics["rec_tar_far_1e-3"] == 1.0, metrics
 
 
 def main():
@@ -189,7 +200,7 @@ def main():
     test_tar_at_far()
     test_acceptance_metrics()
     test_acceptance_metrics_real_record_shape()
-    test_tar_uses_top1()
+    test_tar_uses_rank1()
     print("PASS")
 
 

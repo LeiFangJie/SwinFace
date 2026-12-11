@@ -338,14 +338,17 @@ def compute_acceptance_metrics(samples, far_target: float = 1e-3) -> dict:
         if (truth and truth != "-" and sample.get("status") != "no_face"):
             probe_count += 1
             if sample.get("genuine") is not None:
-                # TAR 按 top-1 判定：错排到异身份的 probe 记为未命中，
-                # 仍留在分母中，避免同身份最高分掩盖 rank-1 错误
+                # TAR 与 FAR 都按 rank-1 决策：top-1 正确只进 TAR，
+                # top-1 错排记未命中，并把这次错误接受的分数计入 FAR
                 if sample.get("best_name") == truth:
                     genuine_scores.append(sample["genuine"])
                 else:
                     genuine_scores.append(-1.0)
-            if sample.get("impostor") is not None:
-                impostor_scores.append(sample["impostor"])
+                    if sample.get("score") is not None:
+                        impostor_scores.append(sample["score"])
+            elif sample.get("score") is not None:
+                # 身份未入库：不参与 TAR，但 top-1 分数可作为陌生 probe 的冒认样本
+                impostor_scores.append(sample["score"])
 
         if sample.get("status") == "no_face":
             continue
