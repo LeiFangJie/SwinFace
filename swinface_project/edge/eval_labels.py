@@ -74,12 +74,17 @@ def is_in_age_buffer(age: float, gender: int) -> bool:
 
 
 def format_age_group_label(age_group: str, gender: str) -> str:
-    """把 young/older + male/female 组合成验收表格里的四类年龄文本"""
+    """把 young/older + male/female 组合成四类年龄文本
+
+    全部使用 ASCII 英文：OpenCV 的 FONT_HERSHEY 字体不支持中文，
+    中文标签在标注图上会显示成问号；该文本同时用于控制台输出，
+    因此统一为英文，例如「young female [18,45)」。
+    """
     if age_group not in AGE_GROUP_NAMES or gender not in GENDER_NAMES:
         return "-"
     if gender == "male":
-        return "年轻男性[18,35)" if age_group == "young" else "中老年男性[35+]"
-    return "年轻女性[18,45)" if age_group == "young" else "中老年女性[45+]"
+        return "young male [18,35)" if age_group == "young" else "older male [35+]"
+    return "young female [18,45)" if age_group == "young" else "older female [45+]"
 
 
 def folder_identity(relative_path: str):

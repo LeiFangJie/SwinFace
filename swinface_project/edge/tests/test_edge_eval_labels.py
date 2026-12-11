@@ -48,8 +48,8 @@ def test_age_mapping():
     assert not is_in_age_buffer(29.9, 0)
     assert is_in_age_buffer(40, 1) and is_in_age_buffer(50, 1)
 
-    assert format_age_group_label("young", "female") == "年轻女性[18,45)"
-    assert format_age_group_label("older", "male") == "中老年男性[35+]"
+    assert format_age_group_label("young", "female") == "young female [18,45)"
+    assert format_age_group_label("older", "male") == "older male [35+]"
 
 
 def test_label_loading():

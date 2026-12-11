@@ -55,7 +55,8 @@ DEFAULT_ONNX = (REPO_ROOT / "swinface_project" / "output" /
 def format_age_group(age_group, age_prob=None, gender=None):
     """格式化年龄段标签（young / older）及置信度
 
-    给出性别时按验收表格显示四类年龄段文本，例如「年轻女性[18,45)」。
+    给出性别时显示四类年龄段文本，例如「young female [18,45)」；
+    必须使用英文，因为标注图由 cv2.putText 绘制，不支持中文字形。
     """
     if not age_group or age_group == "-":
         return "-"
