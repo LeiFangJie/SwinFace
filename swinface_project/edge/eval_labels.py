@@ -135,12 +135,14 @@ def _index_images(image_root: str):
 def _resolve_label_path(image_path, image_root, label_dir, by_relative, by_name):
     """把标签文件里的图片路径解析成相对 image_root 的路径
 
-    依次尝试：相对 image_root 的路径 → 相对标签文件所在目录 → 按文件名索引
-    （同名文件无法消歧时返回 ambiguous）。返回 (相对路径或 None, 失败原因)。
+    依次尝试：相对 image_root 的路径 → 相对标签文件所在目录 → 按文件名索引。
+    文件名回退时，若标签路径带目录，则候选图片的父目录名必须一致，避免把
+    A 身份的标签静默套到同名但不同身份目录的图片上。
+    返回 (相对路径或 None, 失败原因, 匹配方式 path/name/None)。
     """
     normalized = (image_path or "").replace("\\", "/")
     if not normalized:
-        return None, "missing"
+        return None, "missing", None
 
     candidates = []
     if os.path.isabs(normalized):
@@ -159,14 +161,18 @@ def _resolve_label_path(image_path, image_root, label_dir, by_relative, by_name)
     for candidate in candidates:
         key = candidate.replace("\\", "/")
         if key in by_relative:
-            return key, None
+            return key, None, "path"
 
+    label_parent = PurePosixPath(normalized).parent.name
     same_name = by_name.get(os.path.basename(normalized)) or []
+    if label_parent:
+        same_name = [item for item in same_name
+                     if PurePosixPath(item).parent.name == label_parent]
     if not same_name:
-        return None, "missing"
+        return None, "missing", None
     if len(same_name) > 1:
-        return None, "ambiguous"
-    return same_name[0], None
+        return None, "ambiguous", None
+    return same_name[0], None, "name"
 
 
 def _new_label_stats():
@@ -175,6 +181,7 @@ def _new_label_stats():
         "invalid_rows": 0,
         "missing_images": 0,
         "ambiguous_images": 0,
+        "fallback_rows": 0,
         "used_rows": 0,
     }
 
@@ -210,7 +217,7 @@ def load_age_gender_labels(label_file: str, image_root: str):
             stats["invalid_rows"] += 1
             continue
 
-        relative, reason = _resolve_label_path(
+        relative, reason, matched_by = _resolve_label_path(
             row["path"], image_root, label_dir, by_relative, by_name
         )
         if relative is None:
@@ -218,6 +225,8 @@ def load_age_gender_labels(label_file: str, image_root: str):
             continue
         mapping[relative] = (age, gender)
         stats["used_rows"] += 1
+        if matched_by == "name":
+            stats["fallback_rows"] += 1
     return mapping, stats
 
 
@@ -250,7 +259,7 @@ def load_expression_labels(label_file: str, image_root: str):
             stats["invalid_rows"] += 1
             continue
 
-        relative, reason = _resolve_label_path(
+        relative, reason, matched_by = _resolve_label_path(
             row["path"], image_root, label_dir, by_relative, by_name
         )
         if relative is None:
@@ -258,6 +267,8 @@ def load_expression_labels(label_file: str, image_root: str):
             continue
         mapping[relative] = label_index
         stats["used_rows"] += 1
+        if matched_by == "name":
+            stats["fallback_rows"] += 1
     return mapping, stats
 
 
@@ -320,11 +331,19 @@ def compute_acceptance_metrics(samples, far_target: float = 1e-3) -> dict:
     expr_top5_hits = []
     genuine_scores = []
     impostor_scores = []
+    probe_count = 0
 
     for sample in samples:
-        if sample.get("truth") and sample["truth"] != "-":
+        truth = sample.get("truth")
+        if (truth and truth != "-" and sample.get("status") != "no_face"):
+            probe_count += 1
             if sample.get("genuine") is not None:
-                genuine_scores.append(sample["genuine"])
+                # TAR 按 top-1 判定：错排到异身份的 probe 记为未命中，
+                # 仍留在分母中，避免同身份最高分掩盖 rank-1 错误
+                if sample.get("best_name") == truth:
+                    genuine_scores.append(sample["genuine"])
+                else:
+                    genuine_scores.append(-1.0)
             if sample.get("impostor") is not None:
                 impostor_scores.append(sample["impostor"])
 
@@ -368,6 +387,7 @@ def compute_acceptance_metrics(samples, far_target: float = 1e-3) -> dict:
         "rec_tar_far_1e-3": tar,
         "rec_far_at_working_point": far,
         "rec_count": len(genuine_scores),
+        "rec_probe_count": probe_count,
         "rec_impostor_count": len(impostor_scores),
         # FAR 的可分辨率下限为 1/N；大于目标 FAR 时无法精确评估
         "rec_far_resolution": (1.0 / len(impostor_scores)

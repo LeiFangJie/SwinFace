@@ -74,6 +74,7 @@ def test_label_loading():
         assert mapping["Alice/a2.jpg"] == (20.0, 1), mapping
         assert stats["used_rows"] == 3 and stats["invalid_rows"] == 1, stats
         assert stats["missing_images"] == 1, stats
+        assert stats["fallback_rows"] == 1, stats
 
         expression_csv = os.path.join(label_dir, "expression.csv")
         write_csv(expression_csv, ["image", "label"], [
@@ -87,6 +88,19 @@ def test_label_loading():
         assert expr_stats["invalid_rows"] == 1, expr_stats
 
 
+def test_directory_mismatch_not_fallback():
+    """标签路径带目录时，不允许回退到不同身份目录的同名图片"""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        root = os.path.join(temp_dir, "images")
+        touch(os.path.join(root, "Bob", "a1.jpg"))
+        label_csv = os.path.join(temp_dir, "labels.csv")
+        write_csv(label_csv, ["image_path", "age", "gender"],
+                  [["Alice/a1.jpg", 30, 0]])
+        mapping, stats = load_age_gender_labels(label_csv, root)
+        assert mapping == {}, mapping
+        assert stats["missing_images"] == 1, stats
+
+
 def test_tar_at_far():
     tar, far = compute_tar_at_far([0.9, 0.8], [0.2, 0.1])
     assert tar == 1.0 and far == 0.0, (tar, far)
@@ -97,14 +111,17 @@ def test_tar_at_far():
 def test_acceptance_metrics():
     samples = [
         {"truth": "Alice", "status": "known", "genuine": 0.9, "impostor": 0.2,
+         "best_name": "Alice", "score": 0.9,
          "gt_age": 30.0, "gt_gender": 0, "gt_expr": 3,
          "pred_gender": "male", "pred_age_group": "young",
          "pred_expr_index": 3, "pred_expr_top5": [3, 0, 1, 2, 4]},
         {"truth": "Bob", "status": "known", "genuine": 0.7, "impostor": 0.3,
+         "best_name": "Bob", "score": 0.7,
          "gt_age": 38.0, "gt_gender": 0, "gt_expr": 6,
          "pred_gender": "male", "pred_age_group": "young",
          "pred_expr_index": 5, "pred_expr_top5": [5, 4, 6, 3, 2]},
         {"truth": "Bob", "status": "no_face", "genuine": None, "impostor": None,
+         "best_name": "-", "score": 0.0,
          "gt_age": 50.0, "gt_gender": 1, "gt_expr": 1,
          "pred_gender": "-", "pred_age_group": "-",
          "pred_expr_index": None, "pred_expr_top5": None},
@@ -125,10 +142,12 @@ def test_acceptance_metrics_real_record_shape():
     """使用 edge_faceid_infer.py 的真实 record 键名（sex / age_group）"""
     records = [
         {"truth": "Alice", "status": "known", "genuine": 0.9, "impostor": 0.2,
+         "best_name": "Alice", "score": 0.9,
          "gt_age": 30.0, "gt_gender": 0, "gt_expr": 3,
          "sex": "male", "age_group": "young",
          "pred_expr_index": 3, "pred_expr_top5": [3, 0, 1, 2, 4]},
         {"truth": "Bob", "status": "known", "genuine": 0.8, "impostor": 0.1,
+         "best_name": "Bob", "score": 0.8,
          "gt_age": 38.0, "gt_gender": 0, "gt_expr": 6,
          "sex": "male", "age_group": "young",
          "pred_expr_index": 5, "pred_expr_top5": [5, 4, 6, 3, 2]},
@@ -140,14 +159,37 @@ def test_acceptance_metrics_real_record_shape():
     assert metrics["gender_count"] == 2 and metrics["age_count"] == 2, metrics
 
 
+def test_tar_uses_top1():
+    """错排到异身份的 probe 记为未命中，TAR 与 rank-1 识别率一致"""
+    samples = []
+    for index in range(1001):
+        swapped = index == 0
+        samples.append({
+            "truth": "Alice", "status": "known",
+            "genuine": 0.90,
+            "impostor": 0.95 if swapped else 0.10,
+            "best_name": "Bob" if swapped else "Alice",
+            "score": 0.95 if swapped else 0.90,
+            "gt_age": 30.0, "gt_gender": 0, "gt_expr": 3,
+            "sex": "male", "age_group": "young",
+            "pred_gender": "male", "pred_age_group": "young",
+            "pred_expr_index": 3, "pred_expr_top5": [3, 0, 1, 2, 4],
+        })
+    metrics = compute_acceptance_metrics(samples)
+    assert metrics["rec_probe_count"] == 1001, metrics
+    assert abs(metrics["rec_tar_far_1e-3"] - 1000 / 1001) < 1e-9, metrics
+
+
 def main():
     assert folder_identity("Alice/a1.jpg") == "Alice"
     assert folder_identity("root_level.jpg") is None
     test_age_mapping()
     test_label_loading()
+    test_directory_mismatch_not_fallback()
     test_tar_at_far()
     test_acceptance_metrics()
     test_acceptance_metrics_real_record_shape()
+    test_tar_uses_top1()
     print("PASS")
 
 
