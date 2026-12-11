@@ -57,7 +57,8 @@ config.raf_val_ratio = 0.1
 
 # 训练步数
 config.total_step = 20000
-config.warmup_step = 1700
+# 第二阶段加载识别预训练权重后，主干已收敛，warmup 只需覆盖 neck/辅助头
+config.warmup_step = 500
 config.log_every_steps = 200
 config.eval_every_steps = 2000
 config.save_every_steps = 2000
@@ -72,7 +73,8 @@ config.AUG_RANDAUGMENT_BINS = 11
 # 优化
 config.lr = 1e-3
 config.weight_decay = 3e-4
-config.backbone_lr_scale = 0.5
+# 第二阶段降低主干学习率，保护第一阶段学到的识别特征
+config.backbone_lr_scale = 0.1
 config.warmup_lr = 1e-6
 config.min_lr = 1e-5
 config.fp16 = True
