@@ -333,11 +333,17 @@ def compute_acceptance_metrics(samples, far_target: float = 1e-3) -> dict:
 
         gt_gender = sample.get("gt_gender")
         pred_gender = sample.get("pred_gender")
+        if pred_gender is None:
+            # 兼容推理脚本旧记录字段名
+            pred_gender = sample.get("sex")
         if gt_gender is not None and pred_gender in GENDER_NAMES:
             gender_hits.append(int(GENDER_NAMES.index(pred_gender) == gt_gender))
 
         gt_age = sample.get("gt_age")
         pred_age_group = sample.get("pred_age_group")
+        if pred_age_group is None:
+            # 兼容推理脚本旧记录字段名
+            pred_age_group = sample.get("age_group")
         if (gt_age is not None and gt_gender is not None
                 and pred_age_group in AGE_GROUP_NAMES):
             strict_hit = int(AGE_GROUP_NAMES.index(pred_age_group)
@@ -362,6 +368,10 @@ def compute_acceptance_metrics(samples, far_target: float = 1e-3) -> dict:
         "rec_tar_far_1e-3": tar,
         "rec_far_at_working_point": far,
         "rec_count": len(genuine_scores),
+        "rec_impostor_count": len(impostor_scores),
+        # FAR 的可分辨率下限为 1/N；大于目标 FAR 时无法精确评估
+        "rec_far_resolution": (1.0 / len(impostor_scores)
+                               if impostor_scores else None),
         "gender_acc": _mean(gender_hits),
         "gender_count": len(gender_hits),
         "age_acc": strict_correct / age_count if age_count else None,

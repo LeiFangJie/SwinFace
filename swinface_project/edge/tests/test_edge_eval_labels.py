@@ -116,7 +116,28 @@ def test_acceptance_metrics():
     assert metrics["expr_acc1"] == 0.5, metrics    # 样本 1 对，样本 2 错
     assert metrics["expr_acc5"] == 1.0, metrics    # 样本 2 的 6 在 top5
     assert metrics["rec_tar_far_1e-3"] == 1.0, metrics
+    assert metrics["rec_impostor_count"] == 2, metrics
+    assert metrics["rec_far_resolution"] == 0.5, metrics
     assert metrics["kpi"]["gender_pass"] and metrics["kpi"]["age_pass"], metrics
+
+
+def test_acceptance_metrics_real_record_shape():
+    """使用 edge_faceid_infer.py 的真实 record 键名（sex / age_group）"""
+    records = [
+        {"truth": "Alice", "status": "known", "genuine": 0.9, "impostor": 0.2,
+         "gt_age": 30.0, "gt_gender": 0, "gt_expr": 3,
+         "sex": "male", "age_group": "young",
+         "pred_expr_index": 3, "pred_expr_top5": [3, 0, 1, 2, 4]},
+        {"truth": "Bob", "status": "known", "genuine": 0.8, "impostor": 0.1,
+         "gt_age": 38.0, "gt_gender": 0, "gt_expr": 6,
+         "sex": "male", "age_group": "young",
+         "pred_expr_index": 5, "pred_expr_top5": [5, 4, 6, 3, 2]},
+    ]
+    metrics = compute_acceptance_metrics(records)
+    assert metrics["gender_acc"] == 1.0, metrics
+    assert metrics["age_acc"] == 0.5, metrics      # 30 严格对，38 严格错
+    assert metrics["age_buf_acc"] == 1.0, metrics  # 38 落在 [30,40] 缓冲
+    assert metrics["gender_count"] == 2 and metrics["age_count"] == 2, metrics
 
 
 def main():
@@ -126,6 +147,7 @@ def main():
     test_label_loading()
     test_tar_at_far()
     test_acceptance_metrics()
+    test_acceptance_metrics_real_record_shape()
     print("PASS")
 
 

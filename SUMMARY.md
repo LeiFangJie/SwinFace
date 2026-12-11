@@ -75,7 +75,7 @@ input 112×112
 |---|---|---|
 | `_read_utk_label_rows` | 标签文件行 → (图片路径, 连续年龄, 性别) | 年龄/性别只从 CSV 读取，不解析文件名；性别 0=男 / 1=女 |
 | `map_age_to_group` | (age, gender) → 0/1 | 男 `<35` → 0，女 `<45` → 0，其余 1；**连续值直接比较，不做区间枚举** |
-| `is_in_age_buffer` | (age, gender) → bool | 男 [30,40)、女 [40,50)；**仅评估用**，训练标签不受影响 |
+| `is_in_age_buffer` | (age, gender) → bool | 男 [30,40]、女 [40,50]（闭区间）；**仅评估用**，训练标签不受影响 |
 
 - `<18` 岁过滤由 `filter_underage` / `min_age` 控制，train/val/test 同步过滤。
 - 划分缓存 `output/dataset_cache/{ms1m,utk,raf_split}_cache.pkl`，版本号 2/3/1 + `root` + `min_age` + `age_mode` 参与校验，不匹配自动重建。

@@ -445,8 +445,8 @@ def main():
                   "expression": "-", "expr_conf": None, "truth": truth or "-",
                   "genuine": None, "impostor": None, "face_count": len(face_items),
                   "rel": relative_path, "gt_age": gt_age, "gt_gender": gt_gender,
-                  "gt_expr": gt_expr, "pred_expr_index": None,
-                  "pred_expr_top5": None}
+                  "gt_expr": gt_expr, "pred_gender": "-", "pred_age_group": "-",
+                  "pred_expr_index": None, "pred_expr_top5": None}
 
         if not face_items:
             print(f"{path.name:<36} truth={truth or '-':<8} 没检测到人脸")
@@ -507,6 +507,8 @@ def main():
                     expression=primary["result"]["expression"],
                     expr_conf=primary["result"]["expression_prob"],
                     genuine=primary["genuine"], impostor=primary["impostor"],
+                    pred_gender=primary["result"]["gender"],
+                    pred_age_group=primary["age_group"],
                     pred_expr_index=primary["expr_index"],
                     pred_expr_top5=primary["expr_top5"])
                 age_text = format_age_group(record["age_group"], primary["age_prob"],
@@ -518,8 +520,12 @@ def main():
 
         record["img"] = image
         records.append(record)
+        # 递归扫描时不同身份目录可能同名，标注图保留相对路径避免互相覆盖
+        output_rel = relative_path or path.name
+        annotated_path = annotated_dir / output_rel
+        annotated_path.parent.mkdir(parents=True, exist_ok=True)
         cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tofile(
-            str(annotated_dir / path.name))
+            str(annotated_path))
 
     with open(out_dir / "results.csv", "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
@@ -528,7 +534,8 @@ def main():
                          "expr_conf", "truth", "genuine_score", "impostor_score",
                          "face_count"])
         for r in records:
-            writer.writerow([r["file"], r["status"], r["identity"], r["best_name"],
+            writer.writerow([r["rel"] or r["file"], r["status"], r["identity"],
+                             r["best_name"],
                              f"{r['score']:.4f}", f"{r['det']:.4f}", r["sex"], r["age_group"],
                              r["age_prob"], r["expression"],
                              "-" if r["expr_conf"] is None else f"{r['expr_conf']:.4f}",
@@ -632,6 +639,11 @@ def main():
               f"age_buf_acc {format_metric(acceptance['age_buf_acc'])}   "
               f"expr_acc1 {format_metric(acceptance['expr_acc1'])}   "
               f"expr_acc5 {format_metric(acceptance['expr_acc5'])}   {flags}")
+        resolution = acceptance.get("rec_far_resolution")
+        if resolution is not None and resolution > 1e-3:
+            print(f"提示: impostor probe 仅 {acceptance['rec_impostor_count']} 个，"
+                  f"FAR 分辨率 {resolution:.4f} > 1e-3，"
+                  f"rec_tar@1e-3 结果偏保守")
     print(f"标注图 -> {annotated_dir.resolve()}")
     if args.sheet:
         print(f"总览   -> {(out_dir / 'contact_sheet.jpg').resolve()}")
