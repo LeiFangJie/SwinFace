@@ -55,7 +55,9 @@ config.rec_max_images_per_id = None
 config.backbone_lr_scale = 1.0
 # 目标遍数，启动时换算为 total_step
 config.pretrain_passes = 5
-config.warmup_step = 2000
+# 首轮 lr=1e-3 在 warmup 后出现范数爆炸，峰值降到 5e-4 并加长 warmup
+config.lr = 5e-4
+config.warmup_step = 5000
 config.eval_every_steps = 2000
 config.save_every_steps = 20000
 config.recognition_bz = 128

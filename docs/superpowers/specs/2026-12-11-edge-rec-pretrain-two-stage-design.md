@@ -77,11 +77,11 @@
 | `backbone_lr_scale` | `1.0` | 主干完全放开 |
 | `pretrain_passes` | `5` | 目标遍数，启动时换算总步数 |
 | `output` | `output/mobilenetv2_edge_rec_pretrain_full` | 独立输出目录 |
-| `warmup_step` | `2000` | 预训练 warmup 步数 |
+| `warmup_step` | `5000` | 预训练 warmup 步数（首轮 2000 时出现范数爆炸，已加长） |
 | `eval_every_steps` | `2000` | 识别验证间隔 |
 | `save_every_steps` | `20000` | checkpoint 间隔（控制磁盘占用） |
 
-其余（`lr=1e-3`、`weight_decay=3e-4`、`fp16=True`、`recognition_bz=128`、
+其余（`lr=5e-4`、`weight_decay=3e-4`、`fp16=True`、`recognition_bz=128`、
 `recognition_num_workers=0`、`margin_s=64`、`margin_list=(1.0, 0.0, 0.4)`）沿用基础配置。
 
 ### 训练范围

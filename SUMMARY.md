@@ -1,7 +1,7 @@
 # SUMMARY — 边缘端四任务人脸模型（SwinFace 轻量化改造）
 
-> 分支 `feature/edge-mobilenetv2-4task`（已推送 `origin`，当前领先 3 个提交；未合并 `main`）
-> 最后更新：2026-12-11 · 两阶段识别训练（纯识别预训练 + 四任务混合微调）
+> 分支 `feature/edge-mobilenetv2-4task`（已推送 `origin`，当前领先 4 个提交；未合并 `main`）
+> 最后更新：2026-12-13 · 第一阶段 5 遍纯识别预训练完成（test TAR@FAR1e-3 0.9517）
 > 本文是**当前实现的唯一权威说明**。`docs/superpowers/` 下 4 篇历史设计/计划文档的命令与文件名已过期；本次新增的两阶段设计/计划 2 篇与本文一致。
 
 ## 1. 目标与硬指标
@@ -30,9 +30,9 @@
 |---|---|
 | 代码结构 | ✅ 已重构为 `swinface_project/edge/` 单包，20 个 `test_edge_*.py`；本次验证预训练/配置/训练工具相关单测通过 |
 | 模型 | ✅ MobileNetV2 版 4,271,243 参数 / ONNX 16.17MB / opset9 校验通过 |
-| 训练 | ⚠️ 新口径（年龄段二分类 + UTK/RAF）**已完成 20,000 步基线**，但识别欠拟合（test `rec_tar@1e-3` 0.6207、私有集 impostor 余弦均值 0.824）。两阶段训练代码已就绪，**第一阶段 5 遍预训练尚未启动** |
+| 训练 | ⚠️ 基线识别欠拟合（test `rec_tar@1e-3` 0.6207、私有集 impostor 余弦均值 0.824）。**第一阶段 5 遍纯识别预训练已完成**：val 最佳 0.9327 @step 180k，test **0.9517**（cv10 0.9480，acc 0.9793）；**第二阶段混合微调待启动** |
 | 部署 | ⚠️ ONNX 推理链路可用，向量库已用当前模型重建为 **744 条**；私有测试集 `rec_tar@1e-3` 0.9303、gender 0.8790，KPI 未全达标 |
-| 待决策 | ① 第一阶段 5 遍预训练何时启动、结果如何 ② 训练侧验收保持 1:1 验证对还是切 1:N 检索 ③ 表情头是否保留 ④ 基线 `best_model.pt`（566MB）是否归档 |
+| 待决策 | ① 第二阶段混合微调何时启动、结果如何 ② 训练侧验收保持 1:1 验证对还是切 1:N 检索 ③ 表情头是否保留 ④ 基线 `best_model.pt`（566MB）是否归档 |
 
 **基线（单阶段混合训练，`output/mobilenetv2_edge_2w_baseline/`）实测**：val 最优 score 0.8216 @step 17,999；test `rec_tar@1e-3` 0.6207（cv10 0.5746，acc 0.9400）| gender 0.9743 | age_buf 0.9651（strict 0.8902）| raf_acc1 0.8765 | score 0.8163。
 
@@ -95,14 +95,27 @@ input 112×112
 | 训练范围 | 只训 `backbone` + `recognition_head` + margin 分类头；模型以 `Recognition` 输出前向，neck/辅助头不参与 |
 | 数据 | MS1M **全量 5,688,657 张**（`rec_max_images_per_id=None`） |
 | batch / 步数 | 128；**44,442 步/遍 × 5 遍 = 222,210 步** |
-| 优化器 | AdamW，lr 1e-3，wd 3e-4，**backbone ×1.0**（主干全放开） |
-| 调度 | 余弦 + 线性 warmup 2,000 步 |
+| 优化器 | AdamW，lr **5e-4**，wd 3e-4，**backbone ×1.0**（主干全放开） |
+| 调度 | 余弦 + 线性 warmup **5,000 步** |
 | 精度 | FP16（`torch.amp`），梯度裁剪 5.0 |
 | 验证 / 保存 | 每 2,000 步算 val `tar@1e-3_global`；每 20,000 步存 checkpoint；按最优 TAR 存 `best_rec.pt` |
-| 估算 | 实测约 1.9~2.3 步/秒；显存 **7.5 / 8.1 GB**；**约 31~34 小时**；checkpoint 约 0.5GB/个 |
+| 估算 | 实测约 2.1 步/秒；显存 **7.5 / 8.1 GB**；纯计算约 **29 小时**（本次墙钟约 38 小时，中间约 9.3 小时机器休眠）；checkpoint 约 0.5GB/个 |
 | 产出 | `output/mobilenetv2_edge_rec_pretrain_full/best_rec.pt`（含 `state_dict_model` + `state_dict_softmax_fc`） |
 
 `best_rec.pt` 可直接被第二阶段 `edge/train.py --init-weight` 加载，第二阶段代码无需改动；支持 `--resume` 断点续训（调度器总步数与当前配置不一致时会自动重算）。
+
+> 首轮用 lr=1e-3 / warmup 2,000 时，warmup 结束后出现 embedding 范数爆炸（xnorm 冲到 324、TAR 归零，约 1 万步后才恢复）。因此峰值降到 **5e-4**、warmup 拉长到 **5,000 步**，weight_decay 保持 3e-4。
+
+**实测结果（2026-12-13 完成，222,209 步）**：
+
+| 口径 | TAR@FAR1e-3 | cv10 | pair acc | xnorm |
+|---|---|---|---|---|
+| val 最佳 @step 180k（`best_rec.pt`） | 0.9327 | 0.9214 | 0.9790 | 22.65 |
+| val 最终 @step 222k | 0.9293 | 0.9204 | 0.9785 | 22.60 |
+| **test 最佳权重** | **0.9517** | 0.9480 | 0.9793 | 22.66 |
+| test 最终权重 | 0.9483 | 0.9452 | 0.9788 | 22.62 |
+
+test 口径相对基线（0.6207 / cv10 0.5746 / acc 0.9400）提升约 **+0.331**；`best_rec.pt` 取 val 最优的 step 180k，test 也略优于最终权重，第二阶段用它初始化。xnorm 在 step 4k 后稳定在 22~23，未再出现爆炸。
 
 ### 5.2 第二阶段：四任务混合微调（现有流程）
 
@@ -233,7 +246,7 @@ foreach ($t in Get-ChildItem edge\tests\test_*.py) { & $py $t.FullName }   # 全
 
 | # | 问题 | 影响 / 下一步 |
 |---|---|---|
-| 1 | 基线识别欠拟合（test TAR 0.6207；私有 impostor 0.824） | 先跑第一阶段 5 遍纯识别预训练，再执行第二阶段混合微调 |
+| 1 | 基线识别欠拟合（test TAR 0.6207） | 第一阶段已完成（test 0.9517）；下一步执行第二阶段混合微调，观察识别保持情况 |
 | 2 | 第二阶段识别仅 1.94 遍、表情 43.5 遍 | 识别由第一阶段 5 遍全量兜底；表情若仍过拟合，再把 `expression_bz` 降到 16 |
 | 3 | 训练侧识别验收仍为 1:1 验证对，需求是 1:N 检索 | 推理端 `edge_faceid_infer.py` 已提供 1:N 与库比对的 TAR@FAR；训练侧是否切换待定 |
 | 4 | 3,000 对的统计功效不足以"证明" 99.9% | 扩到 ≥3,400 对或改为 1:N 全库检索 |
@@ -243,11 +256,11 @@ foreach ($t in Get-ChildItem edge\tests\test_*.py) { & $py $t.FullName }   # 全
 | 8 | 旧 checkpoint / 旧 embedding 阈值失效 | 旧 checkpoint 已清理，仅保留基线 `best_model.pt`（566MB）；向量库已重建 744 条，新模型上线后需再次重建并复核阈值 |
 | 9 | `--device cpu` 未适配（AMP 固定 cuda）；未写 TensorBoard | 调试用参数；需要曲线时再补 SummaryWriter |
 | 10 | 第二阶段续训会用 checkpoint 里的 `num_steps` 覆盖配置 | 第一阶段已自动按当前配置重算；第二阶段改 `total_step` 续训前先删调度器状态 |
-| 11 | 第一阶段 5 遍约 31~34 小时，checkpoint 约 0.5GB/个 | 预留约 8GB 磁盘；可随时 `--resume` |
+| 11 | 第一阶段纯计算约 29 小时（本次墙钟 38 小时，含 9.3 小时休眠），checkpoint 约 0.5GB/个 | 预留约 8GB 磁盘；可随时 `--resume` |
 | 12 | 私有测试集 gender 0.879 / expr_acc1 0.417，低于训练集 | 存在域偏移；先完成两阶段重训，再在私有集上复核 |
 
 ## 12. 变更轨迹（一句话版）
 
-2026-12-04 首版四任务 MobileNetV2（含 Adience/AffectNet、年龄回归） → 12-07 25,000 步重训（表情 50:50 采样、评估口径修正） → 12-08 灰度输入开关（后废弃） → 12-09 切回 RGB + 过滤 `<18` 岁 → 12-09 年龄改按性别分段的二分类、数据集收敛为 UTK+RAF、新增全局 TAR@FAR 与 KPI 门禁、代码重排为 `edge` 包 → 12-10 年龄/性别/表情标签统一从标签文件读取 → 12-10 `--eval-only` 增加 test 集三张预测拼图 → 12-10 推理端新增私有数据集验收指标（1:N TAR@FAR、性别/年龄/表情 acc）、标签解析模块 `eval_labels.py`，识别真值改为 imagefolder 文件夹名并移除 `--prefix-map` → 12-11 识别 TAR/FAR 统一按 rank-1 决策统计、收紧标签文件名回退、修复年龄显示 → **12-11 新增两阶段训练：`edge/pretrain_rec.py` + `configs/edge_mobilenetv2_rec_pretrain.py`（MS1M 全量、主干全放开、5 遍），第二阶段改为 `backbone_lr_scale=0.1`、`warmup_step=500`，通过 `--init-weight` 加载 `best_rec.pt`**。
+2026-12-04 首版四任务 MobileNetV2（含 Adience/AffectNet、年龄回归） → 12-07 25,000 步重训（表情 50:50 采样、评估口径修正） → 12-08 灰度输入开关（后废弃） → 12-09 切回 RGB + 过滤 `<18` 岁 → 12-09 年龄改按性别分段的二分类、数据集收敛为 UTK+RAF、新增全局 TAR@FAR 与 KPI 门禁、代码重排为 `edge` 包 → 12-10 年龄/性别/表情标签统一从标签文件读取 → 12-10 `--eval-only` 增加 test 集三张预测拼图 → 12-10 推理端新增私有数据集验收指标（1:N TAR@FAR、性别/年龄/表情 acc）、标签解析模块 `eval_labels.py`，识别真值改为 imagefolder 文件夹名并移除 `--prefix-map` → 12-11 识别 TAR/FAR 统一按 rank-1 决策统计、收紧标签文件名回退、修复年龄显示 → **12-11 新增两阶段训练：`edge/pretrain_rec.py` + `configs/edge_mobilenetv2_rec_pretrain.py`（MS1M 全量、主干全放开、5 遍），第二阶段改为 `backbone_lr_scale=0.1`、`warmup_step=500`，通过 `--init-weight` 加载 `best_rec.pt`；首轮第一阶段在 lr=1e-3 下出现范数爆炸，已调整为 lr=5e-4、warmup=5,000** → **12-13 第一阶段 5 遍预训练完成（222,209 步）：val 0.9327 @step 180k、test 0.9517，xnorm 稳定在 22.6**。
 
 旧口径最好的一次结果（仅供对照，不可与当前配置混用）：test rec 0.9317 / age_mae 6.03 / gender 0.9105 / expr 0.7391（RAF 0.8686 / AffectNet 0.6095）/ score 0.8423，baseline 0.8323。

@@ -21,8 +21,10 @@ config.rec_max_images_per_id = None
 config.backbone_lr_scale = 1.0
 # 目标遍数：启动时换算 total_step = len(recognition_loader) * pretrain_passes
 config.pretrain_passes = 5
-# 预训练 warmup 与验证/保存间隔
-config.warmup_step = 2000
+# 首轮 1e-3 在 warmup 结束后出现 embedding 范数爆炸（xnorm 冲到 324、TAR 归零），
+# 峰值降到 5e-4（对齐原版 SwinFace pretrain），并把 warmup 拉长到 5000 步
+config.lr = 5e-4
+config.warmup_step = 5000
 config.eval_every_steps = 2000
 config.save_every_steps = 20000
 # 仅识别任务时显存更宽裕，batch 提到 128
