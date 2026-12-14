@@ -1,8 +1,8 @@
 """导出单文件 4 任务 ONNX 模型并做 onnxruntime 数值校验
 
 用法:
-    python edge/export_onnx.py --config configs/edge_mobilenetv2 \
-        --weight output/mobilenetv2_edge/best_model.pt \
+    python edge/export_onnx.py --config configs/edge_mobilenetv2 
+        --weight output/mobilenetv2_edge/best_model.pt 
         --output output/mobilenetv2_edge/face_id.onnx
 """
 
