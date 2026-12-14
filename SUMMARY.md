@@ -1,7 +1,7 @@
 # SUMMARY — 边缘端四任务人脸模型（SwinFace 轻量化改造）
 
-> 分支 `feature/edge-mobilenetv2-4task`（已推送 `origin`，当前领先 4 个提交；未合并 `main`）
-> 最后更新：2026-12-13 · 第一阶段 5 遍纯识别预训练完成（test TAR@FAR1e-3 0.9517）
+> 分支 `feature/edge-mobilenetv2-4task`（已推送 `origin`，当前领先 5 个提交；未合并 `main`）
+> 最后更新：2026-12-14 · 第二阶段四任务混合训练完成（test score 0.9444）
 > 本文是**当前实现的唯一权威说明**。`docs/superpowers/` 下 4 篇历史设计/计划文档的命令与文件名已过期；本次新增的两阶段设计/计划 2 篇与本文一致。
 
 ## 1. 目标与硬指标
@@ -30,9 +30,9 @@
 |---|---|
 | 代码结构 | ✅ 已重构为 `swinface_project/edge/` 单包，20 个 `test_edge_*.py`；本次验证预训练/配置/训练工具相关单测通过 |
 | 模型 | ✅ MobileNetV2 版 4,271,243 参数 / ONNX 16.17MB / opset9 校验通过 |
-| 训练 | ⚠️ 基线识别欠拟合（test `rec_tar@1e-3` 0.6207、私有集 impostor 余弦均值 0.824）。**第一阶段 5 遍纯识别预训练已完成**：val 最佳 0.9327 @step 180k，test **0.9517**（cv10 0.9480，acc 0.9793）；**第二阶段混合微调待启动** |
-| 部署 | ⚠️ ONNX 推理链路可用，向量库已用当前模型重建为 **744 条**；私有测试集 `rec_tar@1e-3` 0.9303、gender 0.8790，KPI 未全达标 |
-| 待决策 | ① 第二阶段混合微调何时启动、结果如何 ② 训练侧验收保持 1:1 验证对还是切 1:N 检索 ③ 表情头是否保留 ④ 基线 `best_model.pt`（566MB）是否归档 |
+| 训练 | ⚠️ **两阶段训练已完成**。第一阶段 val 0.9327 / test 0.9517；第二阶段 20,000 步：test **rec 0.9513**（cv10 0.9476，acc 0.9780）、gender 0.9856、age_buf 0.9600（strict 0.8867）、expr_acc1 0.8735、score **0.9444**。识别较单阶段基线（0.6207）提升 +0.331，混合训练后基本无损；但距 KPI 0.999 仍有差距 |
+| 部署 | ⚠️ ONNX 推理链路可用，向量库仍为旧模型的 **744 条**；私有测试集 `rec_tar@1e-3` 0.9303、gender 0.8790，需用第二阶段新模型重新导出、重建库并复核 |
+| 待决策 | ① 是否对第二阶段做 warm restart（约 5k 步）继续提升表情/识别 ② 训练侧验收保持 1:1 验证对还是切 1:N 检索 ③ 表情头是否保留 ④ 基线 `best_model.pt`（566MB）是否归档 |
 
 **基线（单阶段混合训练，`output/mobilenetv2_edge_2w_baseline/`）实测**：val 最优 score 0.8216 @step 17,999；test `rec_tar@1e-3` 0.6207（cv10 0.5746，acc 0.9400）| gender 0.9743 | age_buf 0.9651（strict 0.8902）| raf_acc1 0.8765 | score 0.8163。
 
@@ -123,14 +123,14 @@ test 口径相对基线（0.6207 / cv10 0.5746 / acc 0.9400）提升约 **+0.331
 |---|---|
 | 脚本 / 配置 | `edge/train.py` + `configs/edge_mobilenetv2.py` |
 | 总 batch | 128 = 识别 80 + 年龄/性别 24 + 表情 24 |
-| 优化器 | AdamW，lr 1e-3，wd 3e-4，**backbone ×0.1**（保护预训练特征），warmup_lr 1e-6，min_lr 1e-5 |
+| 优化器 | AdamW，lr **5e-4**，wd 3e-4，**backbone ×0.1**（保护预训练特征），warmup_lr 1e-6，min_lr 1e-5 |
 | 调度 | 余弦 + 线性 warmup **500 步**（主干已收敛，只需覆盖 neck/辅助头） |
 | 步数 | `total_step=20,000`；log 200步 / eval 2,000步 / save 2,000步 |
 | 精度 | FP16（`torch.amp`），FP32 主干权重副本用于导出 |
 | 识别损失 | CosFace `s=64, m=(1.0, 0.0, 0.4)` |
 | 属性损失 | 年龄段 / 性别 CE(label_smoothing 0.05)，表情 CE(0.1)（focal 开关默认关） |
 | 损失权重 | 识别 1.0 / 年龄 1.5 / 性别 1.5 / 表情 1.5 |
-| 选型分数 | `0.40·rec_tar_far_global + 0.25·gender_acc + 0.20·age_buf_acc + 0.15·raf_acc1`（只用于选 checkpoint） |
+| 选型分数 | `0.40·rec_tar_far_global + 0.20·gender_acc + 0.20·age_buf_acc + 0.20·raf_acc1`（只用于选 checkpoint） |
 | 增强 | ColorJitter 0.4、RandAugment(2 ops, mag 9, 11 bins)、RandomErasing 0.25、bicubic |
 
 **数据淹没（第二阶段，按 20,000 步）**：
@@ -144,6 +144,15 @@ test 口径相对基线（0.6207 / cv10 0.5746 / acc 0.9400）提升约 **+0.331
 识别在第二阶段只有 1.94 遍，但此时主干已由第一阶段 5 遍全量预训练获得人脸判别特征；第二阶段的作用是适配 neck/辅助头并保持识别能力，不再从零学识别。表情不超过 45 遍，过拟合由每 2,000 步验证 + best_model 选型兜住。
 
 **显存与速度（第二阶段，8GB 卡）**：总 batch 128 峰值约 6.5GB、0.7~1.2 秒/步；总 batch >~160 会退化到系统内存（batch 320 时峰值 13.7GB、约 24 秒/步）。验证约 60~120 秒，最终 test 约 145 秒；每次验证前清梯度 + `empty_cache()`，否则第二次验证会从 68 秒劣化到 11 分钟。识别集 `num_workers=0`（MS1M 索引数百万路径，spawn 子进程会爆内存），其余 2 个 worker。
+
+**实测结果（2026-12-13 完成，20,000 步，best @step 20k）**：
+
+| 口径 | rec_tar@1e-3 | cv10 | pair acc | gender | age_buf (strict) | expr_acc1 | score |
+|---|---|---|---|---|---|---|---|
+| val 最佳 | 0.9260 | 0.9204 | 0.9792 | 0.9856 | 0.9656 (0.8943) | 0.8718 | 0.9350 |
+| **test** | **0.9513** | 0.9476 | 0.9780 | **0.9856** | **0.9600** (0.8867) | **0.8735** | **0.9444** |
+
+对比单阶段基线 test：rec 0.6207 / gender 0.9743 / age_buf 0.9651 / expr 0.8765 / score 0.8163。识别大幅提升，辅助任务基本持平或略优；识别在混合训练后与第一阶段 test 0.9517 基本一致（-0.0004），说明 backbone ×0.1 + lr 5e-4 有效保护了预训练特征。
 
 ## 6. 评估（`swinface_project/edge/evaluate.py`）
 
@@ -246,7 +255,7 @@ foreach ($t in Get-ChildItem edge\tests\test_*.py) { & $py $t.FullName }   # 全
 
 | # | 问题 | 影响 / 下一步 |
 |---|---|---|
-| 1 | 基线识别欠拟合（test TAR 0.6207） | 第一阶段已完成（test 0.9517）；下一步执行第二阶段混合微调，观察识别保持情况 |
+| 1 | 单阶段基线识别欠拟合（test TAR 0.6207） | 两阶段已完成：第二阶段 test 0.9513，混合训练基本无损；下一步导出 ONNX、重建库并在私有集复核 |
 | 2 | 第二阶段识别仅 1.94 遍、表情 43.5 遍 | 识别由第一阶段 5 遍全量兜底；表情若仍过拟合，再把 `expression_bz` 降到 16 |
 | 3 | 训练侧识别验收仍为 1:1 验证对，需求是 1:N 检索 | 推理端 `edge_faceid_infer.py` 已提供 1:N 与库比对的 TAR@FAR；训练侧是否切换待定 |
 | 4 | 3,000 对的统计功效不足以"证明" 99.9% | 扩到 ≥3,400 对或改为 1:N 全库检索 |
@@ -261,6 +270,6 @@ foreach ($t in Get-ChildItem edge\tests\test_*.py) { & $py $t.FullName }   # 全
 
 ## 12. 变更轨迹（一句话版）
 
-2026-12-04 首版四任务 MobileNetV2（含 Adience/AffectNet、年龄回归） → 12-07 25,000 步重训（表情 50:50 采样、评估口径修正） → 12-08 灰度输入开关（后废弃） → 12-09 切回 RGB + 过滤 `<18` 岁 → 12-09 年龄改按性别分段的二分类、数据集收敛为 UTK+RAF、新增全局 TAR@FAR 与 KPI 门禁、代码重排为 `edge` 包 → 12-10 年龄/性别/表情标签统一从标签文件读取 → 12-10 `--eval-only` 增加 test 集三张预测拼图 → 12-10 推理端新增私有数据集验收指标（1:N TAR@FAR、性别/年龄/表情 acc）、标签解析模块 `eval_labels.py`，识别真值改为 imagefolder 文件夹名并移除 `--prefix-map` → 12-11 识别 TAR/FAR 统一按 rank-1 决策统计、收紧标签文件名回退、修复年龄显示 → **12-11 新增两阶段训练：`edge/pretrain_rec.py` + `configs/edge_mobilenetv2_rec_pretrain.py`（MS1M 全量、主干全放开、5 遍），第二阶段改为 `backbone_lr_scale=0.1`、`warmup_step=500`，通过 `--init-weight` 加载 `best_rec.pt`；首轮第一阶段在 lr=1e-3 下出现范数爆炸，已调整为 lr=5e-4、warmup=5,000** → **12-13 第一阶段 5 遍预训练完成（222,209 步）：val 0.9327 @step 180k、test 0.9517，xnorm 稳定在 22.6**。
+2026-12-04 首版四任务 MobileNetV2（含 Adience/AffectNet、年龄回归） → 12-07 25,000 步重训（表情 50:50 采样、评估口径修正） → 12-08 灰度输入开关（后废弃） → 12-09 切回 RGB + 过滤 `<18` 岁 → 12-09 年龄改按性别分段的二分类、数据集收敛为 UTK+RAF、新增全局 TAR@FAR 与 KPI 门禁、代码重排为 `edge` 包 → 12-10 年龄/性别/表情标签统一从标签文件读取 → 12-10 `--eval-only` 增加 test 集三张预测拼图 → 12-10 推理端新增私有数据集验收指标（1:N TAR@FAR、性别/年龄/表情 acc）、标签解析模块 `eval_labels.py`，识别真值改为 imagefolder 文件夹名并移除 `--prefix-map` → 12-11 识别 TAR/FAR 统一按 rank-1 决策统计、收紧标签文件名回退、修复年龄显示 → **12-11 新增两阶段训练：`edge/pretrain_rec.py` + `configs/edge_mobilenetv2_rec_pretrain.py`（MS1M 全量、主干全放开、5 遍），第二阶段改为 `backbone_lr_scale=0.1`、`warmup_step=500`，通过 `--init-weight` 加载 `best_rec.pt`；首轮第一阶段在 lr=1e-3 下出现范数爆炸，已调整为 lr=5e-4、warmup=5,000** → **12-13 第一阶段 5 遍预训练完成（222,209 步）：val 0.9327 @step 180k、test 0.9517，xnorm 稳定在 22.6；第二阶段 lr 同步从 1e-3 降到 5e-4** → **12-13 第二阶段 20,000 步完成：test rec 0.9513 / gender 0.9856 / age_buf 0.9600 / expr 0.8735 / score 0.9444（best @step 20k）**。
 
 旧口径最好的一次结果（仅供对照，不可与当前配置混用）：test rec 0.9317 / age_mae 6.03 / gender 0.9105 / expr 0.7391（RAF 0.8686 / AffectNet 0.6095）/ score 0.8423，baseline 0.8323。

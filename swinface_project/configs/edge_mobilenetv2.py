@@ -71,7 +71,8 @@ config.AUG_RANDAUGMENT_MAGNITUDE = 9
 config.AUG_RANDAUGMENT_BINS = 11
 
 # 优化
-config.lr = 1e-3
+# 与第一阶段识别头 lr 保持一致，避免 1e-3 再次把预训练识别头推离平衡点
+config.lr = 5e-4
 config.weight_decay = 3e-4
 # 第二阶段降低主干学习率，保护第一阶段学到的识别特征
 config.backbone_lr_scale = 0.1
@@ -93,6 +94,6 @@ config.expression_use_focal = False
 config.expression_focal_gamma = 1.5
 
 # 评估、选型与部署阈值
-config.score_weights = (0.40, 0.25, 0.20, 0.15)
+config.score_weights = (0.40, 0.20, 0.20, 0.20)
 config.eval_age_older_threshold = 0.50
 config.age_older_threshold = 0.55
