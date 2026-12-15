@@ -1,7 +1,8 @@
 """边缘端 4 任务 ONNX 封装
 
 用于建库/识别脚本的 4 任务推理：
-    - 检测与 5 点对齐由 insightface 完成，本模块负责 112x112 对齐裁剪图推理；
+    - 检测由 YunetOnnxDetector 完成，5 点对齐由 yunet_face.norm_crop 完成，
+      本模块负责 112x112 对齐裁剪图推理；
     - 输入 112x112、归一化到 [-1, 1]；
     - 灰度开关 input_grayscale 与年龄偏年轻阈值 age_older_threshold 从 ONNX 元数据读取；
     - 输出 512 维 embedding（已 L2 归一化）、年龄段（young/older）、性别、表情。
@@ -10,7 +11,11 @@
 import cv2
 import numpy as np
 import onnxruntime as ort
-from insightface.utils import face_align
+
+try:
+    from .yunet_face import DetectedFace, norm_crop
+except ImportError:  # 直接以脚本方式运行
+    from yunet_face import DetectedFace, norm_crop
 
 EXPRESSION_NAMES = [
     "Surprise",
@@ -53,9 +58,7 @@ class EdgeOnnxRecognizer:
 
     def _align(self, image, face):
         """按 5 点关键点对齐裁剪"""
-        return face_align.norm_crop(
-            image, landmark=face.kps, image_size=self.image_size
-        )
+        return norm_crop(image, face.kps, self.image_size)
 
     def _blob(self, crop):
         """BGR 裁剪 → NCHW float32 [-1, 1]"""
@@ -68,8 +71,8 @@ class EdgeOnnxRecognizer:
         blob = (scaled - 0.5) / 0.5
         return np.transpose(blob, (2, 0, 1))[None]
 
-    def analyze(self, image, face):
-        """对整图 + insightface Face 对象做对齐后推理"""
+    def analyze(self, image, face: DetectedFace):
+        """对整图 + DetectedFace 做对齐后推理"""
         return self.analyze_from_crop(self._align(image, face))
 
     def analyze_from_crop(self, crop):

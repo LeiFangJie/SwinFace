@@ -26,9 +26,9 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from insightface.app import FaceAnalysis
 
 from edge_faceid_db.edge_onnx import EdgeOnnxRecognizer
+from edge_faceid_db.yunet_face import YunetOnnxDetector, norm_crop
 from swinface_project.edge.eval_labels import (
     compute_acceptance_metrics,
     folder_identity,
@@ -50,6 +50,8 @@ DEFAULT_DB = REPO_ROOT / "edge_faceid_db" / "edge_faceid.db"
 # 与 configs/edge_mobilenetv2.py 的 cfg.output 保持一致；换主干后用 --onnx 覆盖
 DEFAULT_ONNX = (REPO_ROOT / "swinface_project" / "output" /
                 "mobilenetv2_edge" / "faceid.onnx")
+# YuNet 检测模型默认放在 edge_faceid_db 下，--onnx 仍指 4 任务识别模型；可用 --det-onnx 切换 n/s
+DEFAULT_DET_ONNX = REPO_ROOT / "edge_faceid_db" / "yunet_n_640_opset9.onnx"
 
 
 def format_age_group(age_group, age_prob=None, gender=None):
@@ -78,6 +80,8 @@ def parse_args():
     parser.add_argument("--images", required=True, help="图片或文件夹")
     parser.add_argument("--db", default=str(DEFAULT_DB))
     parser.add_argument("--onnx", default=str(DEFAULT_ONNX))
+    parser.add_argument("--det-onnx", default=str(DEFAULT_DET_ONNX),
+                        help="YuNet 检测模型路径（默认 edge_faceid_db/yunet_n_640_opset9.onnx）")
     parser.add_argument("--n", type=int, default=0, help="随机抽 N 张，0=全部")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--threshold", type=float, default=0.80,
@@ -93,8 +97,6 @@ def parse_args():
                              "提供后统计表情 acc1/acc5")
     parser.add_argument("--fallback-whole", action="store_true",
                         help="未检测到人脸时把整张图当作一张脸")
-    parser.add_argument("--det-model", default="buffalo_s")
-    parser.add_argument("--det-size", type=int, default=640)
     parser.add_argument("--min-score", type=float, default=0.5)
     parser.add_argument("--age-older-threshold", type=float, default=None,
                         help="判定为 older(中老年) 的概率阈值，默认读取 ONNX 元数据(0.55)")
@@ -375,10 +377,13 @@ def main():
     args = parse_args()
     db_path = Path(args.db)
     onnx_path = Path(args.onnx)
+    det_onnx_path = Path(args.det_onnx)
     if not db_path.exists():
         raise SystemExit(f"数据库不存在: {db_path}")
     if not onnx_path.exists():
         raise SystemExit(f"ONNX 模型不存在: {onnx_path}")
+    if not det_onnx_path.exists():
+        raise SystemExit(f"检测模型不存在: {det_onnx_path}")
 
     names, vectors, _ = load_db(db_path)
     image_root = Path(args.images)
@@ -398,9 +403,7 @@ def main():
     if args.n and args.n < len(targets):
         targets = random.Random(args.seed).sample(targets, args.n)
 
-    app = FaceAnalysis(name=args.det_model, allowed_modules=["detection"],
-                       providers=["CPUExecutionProvider"])
-    app.prepare(ctx_id=-1, det_size=(args.det_size, args.det_size))
+    detector = YunetOnnxDetector(det_onnx_path, score_thresh=args.min_score)
     edge = EdgeOnnxRecognizer(onnx_path, age_older_threshold=args.age_older_threshold)
 
     out_dir = Path(args.out)
@@ -423,7 +426,7 @@ def main():
                              if relative_path else (None, None))
         gt_expr = (expression_labels.get(relative_path)
                    if relative_path else None)
-        faces = sorted(app.get(image), key=lambda f: -float(
+        faces = sorted(detector.detect(image), key=lambda f: -float(
             (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1])))
         faces = [f for f in faces if float(f.det_score) >= args.min_score]
 
@@ -436,8 +439,7 @@ def main():
         else:
             face_items = []
             for face in faces:
-                from insightface.utils import face_align
-                crop = face_align.norm_crop(image, landmark=face.kps, image_size=112)
+                crop = norm_crop(image, face.kps, 112)
                 face_items.append((face.bbox, crop, float(face.det_score), face.kps))
 
         record = {"file": path.name, "img": image, "face": None, "det": 0.0,

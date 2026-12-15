@@ -1,12 +1,12 @@
 """建库：用 MobileNetV2 ONNX 提特征，写入 SQLite。
 
 流程：
-    扫描 <data-dir>/<身份名>/*.jpg → insightface 检测 + 5 点对齐
+    扫描 <data-dir>/<身份名>/*.jpg → YuNet 检测 + 5 点对齐
     → MobileNetV2 ONNX 提 512 维特征（L2 归一化）→ 写入 edge_faceid.db
 
 用法：
     # 在仓库根目录运行
-    python edge_faceid_db/edge_build_db.py --data-dir "D:\\Annotation\\object_detecttion\\recognition_test_data"
+    python edge_faceid_db/edge_build_db.py --data-dir "D:\\Annotation\\object_detecttion\\recognition_test_data" --reset
 
     # 指定数据库与模型
     python edge_faceid_db/edge_build_db.py --data-dir ... --db edge_faceid_db/edge_faceid.db \
@@ -21,12 +21,13 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from insightface.app import FaceAnalysis
 
 try:
     from .edge_onnx import EdgeOnnxRecognizer
+    from .yunet_face import YunetOnnxDetector, norm_crop
 except ImportError:  # 直接以脚本方式运行
     from edge_onnx import EdgeOnnxRecognizer
+    from yunet_face import YunetOnnxDetector, norm_crop
 
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".bmp"}
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -35,6 +36,8 @@ DEFAULT_DB = SCRIPT_DIR / "edge_faceid.db"
 # 与 configs/edge_mobilenetv2.py 的 cfg.output 保持一致；换主干训练后用 --onnx 覆盖
 DEFAULT_ONNX = (REPO_ROOT / "swinface_project" / "output" /
                 "mobilenetv2_edge" / "faceid.onnx")
+# YuNet 检测模型默认放在本目录，--onnx 仍指 4 任务识别模型；可用 --det-onnx 切换 n/s
+DEFAULT_DET_ONNX = SCRIPT_DIR / "yunet_n_640_opset9.onnx"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS faces (
@@ -62,8 +65,9 @@ def main() -> int:
     parser.add_argument("--data-dir", required=True, help="一级子目录名为身份名")
     parser.add_argument("--db", default=str(DEFAULT_DB))
     parser.add_argument("--onnx", default=str(DEFAULT_ONNX))
+    parser.add_argument("--det-onnx", default=str(DEFAULT_DET_ONNX),
+                        help="YuNet 检测模型路径（默认 edge_faceid_db/yunet_n_640_opset9.onnx）")
     parser.add_argument("--min-score", type=float, default=0.5)
-    parser.add_argument("--det-size", type=int, default=640)
     parser.add_argument("--reset", action="store_true", help="删掉已有库重来")
     args = parser.parse_args()
 
@@ -75,15 +79,17 @@ def main() -> int:
     if not onnx_path.exists():
         print(f"ONNX 模型不存在: {onnx_path}")
         return 1
+    det_onnx_path = Path(args.det_onnx)
+    if not det_onnx_path.exists():
+        print(f"检测模型不存在: {det_onnx_path}")
+        return 1
 
     db_path = Path(args.db)
     if args.reset and db_path.exists():
         db_path.unlink()
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
-    app = FaceAnalysis(name="buffalo_s", allowed_modules=["detection"],
-                       providers=["CPUExecutionProvider"])
-    app.prepare(ctx_id=-1, det_size=(args.det_size, args.det_size))
+    detector = YunetOnnxDetector(det_onnx_path, score_thresh=args.min_score)
     edge = EdgeOnnxRecognizer(onnx_path)
     # 模型标识从 ONNX 所在输出目录名派生，换主干后无需再改这里
     model_tag = f"edge_{onnx_path.parent.name}_onnx"
@@ -116,7 +122,7 @@ def main() -> int:
             skipped.append(f"{path.name}: 读图失败")
             continue
 
-        faces = app.get(image)
+        faces = detector.detect(image)
         if not faces:
             st["noface"] += 1
             skipped.append(f"{path.name}: 未检出人脸")
@@ -129,7 +135,8 @@ def main() -> int:
             skipped.append(f"{path.name}: 检测分过低 {face.det_score:.2f}")
             continue
 
-        embedding = edge.analyze(image, face)["embedding"]
+        crop = norm_crop(image, face.kps, 112)
+        embedding = edge.analyze_from_crop(crop)["embedding"]
         conn.execute(
             "INSERT OR REPLACE INTO faces(name, image_path, det_score, embedding) VALUES (?,?,?,?)",
             (person, str(path), float(face.det_score), embedding.tobytes()),
